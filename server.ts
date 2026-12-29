@@ -13,7 +13,7 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -28,6 +28,12 @@ interface TranslateItemInput {
   currentBytes?: number;
 }
 
+interface GlossaryInput {
+  source: string;
+  target: string;
+  doNotTranslate?: boolean;
+}
+
 interface TranslateBody {
   strings: TranslateItemInput[];
   targetLang?: string;
@@ -36,6 +42,7 @@ interface TranslateBody {
   strictLimit?: boolean;
   shortenMode?: boolean;
   encoding?: string;
+  glossary?: GlossaryInput[];
 }
 
 app.post('/api/translate', async (req: Request, res: Response) => {
@@ -88,6 +95,33 @@ app.post('/api/translate', async (req: Request, res: Response) => {
     const shortenMode = Boolean(body.shortenMode);
     const encoding = typeof body.encoding === 'string' ? body.encoding.slice(0, 20) : 'utf8';
 
+    // Only inject glossary terms that actually appear in this batch to keep latency & tokens low
+    const batchTextLower = sanitized
+      .map((s) => `${s.text} ${s.currentTranslation ?? ''}`)
+      .join('\n')
+      .toLowerCase();
+    const activeGlossary = Array.isArray(body.glossary)
+      ? body.glossary
+          .filter(
+            (g): g is GlossaryInput =>
+              Boolean(g) &&
+              typeof g.source === 'string' &&
+              g.source.trim().length > 0 &&
+              batchTextLower.includes(g.source.trim().toLowerCase())
+          )
+          .slice(0, 40)
+          .map((g) => {
+            const src = g.source.trim().slice(0, 80);
+            if (g.doNotTranslate) return `- "${src}" -> manter "${src}" (não traduzir)`;
+            const tgt = typeof g.target === 'string' ? g.target.trim().slice(0, 80) : src;
+            return `- "${src}" -> "${tgt}"`;
+          })
+      : [];
+    const glossaryBlock =
+      activeGlossary.length > 0
+        ? `Glossário obrigatório da comunidade (siga exatamente):\n${activeGlossary.join('\n')}`
+        : '';
+
     const byteRule =
       encoding === 'utf16le' || encoding === 'utf16be'
         ? `Codificação ${encoding}: CADA caractere ocupa EXATAMENTE 2 bytes (portanto o limite em caracteres é maxBytes / 2).`
@@ -98,41 +132,56 @@ app.post('/api/translate', async (req: Request, res: Response) => {
     const systemInstruction = shortenMode
       ? [
           `Você é especialista em adaptação/localização concisa de jogos de PC para ${targetLang}.`,
-          'TAREFA: Cada item contém uma tradução que ULTRAPASSOU o limite rígido de bytes (currentBytes > maxBytes).',
-          'Reescreva "currentTranslation" de forma MAIS CURTA e natural (usando sinônimos menores, contrações ou abreviações comuns de jogos quando necessário) para que COUBA dentro de maxBytes.',
+          'TAREFA: Cada item tem i (índice), t (original), m (maxBytes), c (tradução atual) e cb (bytes atuais > m).',
+          'Reescreva "c" de forma MAIS CURTA e natural (sinônimos menores, contrações ou abreviações comuns de jogos) para caber em m bytes. Responda apenas JSON [{i, t}].',
           byteRule,
-          'Regras obrigatórias:',
+          'Regras:',
           '1. Preserve EXATAMENTE todos os placeholders/tags (%s, %d, %1$s, {0}, {name}, \\n, \\r, \\t, <...>, [...]).',
-          '2. O texto final DEVE ser mais curto que currentTranslation e tentar ficar com tamanho <= maxBytes.',
+          '2. O texto final "t" DEVE ser mais curto que "c" e tentar ter tamanho <= m.',
           stripAccents
-            ? '3. Remova todos os acentos e cedilha (ex: "nao", "voce", "acao") para economizar bytes.'
-            : '3. Mantenha acentos naturais apenas se couberem; se faltar 1 ou 2 bytes, prefira palavras mais curtas.',
+            ? '3. Sem acentos nem cedilha (ex: "nao", "voce", "acao") para economizar bytes.'
+            : '3. Mantenha acentos apenas se couberem; se faltar 1-2 bytes, prefira palavras menores.',
+          glossaryBlock,
           gameContext ? `Contexto do jogo: ${gameContext}` : '',
         ]
           .filter(Boolean)
           .join('\n')
       : [
           `Você é um tradutor profissional de localização de jogos de PC para ${targetLang}.`,
-          byteRule,
-          'Regras obrigatórias:',
-          '1. Preserve EXATAMENTE todos os placeholders, variáveis e tags de código como %s, %d, %1$s, {0}, {name}, \\n, \\r, \\t, <color=...>, </color>, [b], [/b]. Nunca traduza ou remova esses símbolos.',
+          strictLimit ? byteRule : '',
+          'Responda apenas JSON [{i, t}] mantendo o mesmo índice numérico i de cada entrada.',
+          'Regras:',
+          '1. Preserve EXATAMENTE todos os placeholders/tags (%s, %d, %1$s, {0}, {name}, \\n, \\r, \\t, <color=...>, </color>, [b], [/b]).',
           strictLimit
-            ? '2. LIMITE RÍGIDO ATIVADO: A tradução NÃO PODE ultrapassar maxBytes. Prefira expressões curtas, diretas e naturais de jogos para caber exatamente ou sobrar espaço dentro de maxBytes.'
-            : '2. Respeite o orçamento de bytes (maxBytes) de cada string sempre que possível, usando traduções naturais e concisas em jogos.',
-          '3. Se uma entrada for claramente uma chave técnica/identificador interno sem texto humano (ex: "ui_btn_ok_v2"), mantenha igual ao original.',
+            ? '2. LIMITE RÍGIDO: "t" NÃO PODE ultrapassar m bytes. Use expressões curtas e naturais de jogos.'
+            : '2. Traduza TODO o texto de forma completa e natural — IGNORE qualquer limite de tamanho nesta etapa.',
+          '3. Chaves técnicas/identificadores internos sem texto humano (ex: "ui_btn_ok_v2"): mantenha igual.',
           stripAccents
-            ? '4. NÃO use acentos nem cedilha (ex: use "nao", "voce", "acao", "configuracoes") porque o jogo exige ASCII simples.'
-            : '4. Use ortografia e acentuação natural do português brasileiro.',
-          gameContext ? `Contexto informado pelo usuário sobre o jogo: ${gameContext}` : '',
+            ? '4. SEM acentos nem cedilha (ex: "nao", "voce", "acao").'
+            : '4. Ortografia natural do português brasileiro.',
+          glossaryBlock,
+          gameContext ? `Contexto do jogo: ${gameContext}` : '',
         ]
           .filter(Boolean)
           .join('\n');
 
-    const prompt = JSON.stringify(sanitized);
+    // Use short numeric indices & 1-2 letter keys to cut ~35-45% of generated output tokens (much faster!)
+    const promptPayload = shortenMode
+      ? sanitized.map((item, idx) => ({
+          i: idx,
+          t: item.text,
+          m: item.maxBytes,
+          c: item.currentTranslation ?? '',
+          cb: item.currentBytes ?? 0,
+        }))
+      : strictLimit
+        ? sanitized.map((item, idx) => ({ i: idx, t: item.text, m: item.maxBytes }))
+        : sanitized.map((item, idx) => ({ i: idx, t: item.text }));
+    const prompt = JSON.stringify(promptPayload);
 
     const callModel = () =>
       ai.interactions.create({
-        model: 'gemini-helium',
+        model: 'gemini-3.5-flash-lite',
         system_instruction: systemInstruction,
         input: prompt,
         store: false,
@@ -147,26 +196,66 @@ app.post('/api/translate', async (req: Request, res: Response) => {
             items: {
               type: 'object',
               properties: {
-                id: { type: 'string' },
-                translation: { type: 'string' },
+                i: { type: 'integer' },
+                t: { type: 'string' },
               },
-              required: ['id', 'translation'],
+              required: ['i', 't'],
             },
           },
         },
       });
 
-    let interaction;
+    const parseOutput = (rawText?: string) => {
+      const cleaned = (rawText?.trim() || '[]')
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      const data = JSON.parse(cleaned);
+      if (!Array.isArray(data)) return null;
+      const mapped: Array<{ id: string; translation: string }> = [];
+      for (const item of data) {
+        if (
+          item &&
+          typeof item.i === 'number' &&
+          Number.isInteger(item.i) &&
+          item.i >= 0 &&
+          item.i < sanitized.length &&
+          typeof item.t === 'string'
+        ) {
+          mapped.push({ id: sanitized[item.i].id, translation: item.t });
+        } else if (item && typeof item.id === 'string' && typeof item.translation === 'string') {
+          mapped.push({ id: item.id, translation: item.translation });
+        }
+      }
+      return mapped;
+    };
+
+    let parsed: Array<{ id: string; translation: string }> | null = null;
     try {
-      interaction = await callModel();
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 650));
-      interaction = await callModel();
+      const interaction = await callModel();
+      parsed = parseOutput(interaction.output_text);
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      // Fail immediately on quota/auth errors instead of hanging in retries
+      if (/RESOURCE_EXHAUSTED|429|Rate limit|PERMISSION_DENIED|API_KEY_INVALID|403|401/i.test(msg)) {
+        throw firstErr;
+      }
+      // Retry once only on transient errors or malformed JSON
     }
 
-    const rawOutput = interaction.output_text?.trim() || '[]';
-    const parsed = JSON.parse(rawOutput);
-    if (!Array.isArray(parsed)) {
+    if (!parsed) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const retryInteraction = await callModel();
+      try {
+        parsed = parseOutput(retryInteraction.output_text);
+      } catch {
+        res.status(502).json({ error: 'Resposta inválida do serviço de tradução. Tente novamente.' });
+        return;
+      }
+    }
+
+    if (!parsed) {
       res.status(502).json({ error: 'Resposta inválida do serviço de tradução.' });
       return;
     }
@@ -182,9 +271,12 @@ app.post('/api/translate', async (req: Request, res: Response) => {
       });
       return;
     }
-    if (/RESOURCE_EXHAUSTED|429/i.test(message)) {
+    if (/RESOURCE_EXHAUSTED|429|Rate limit/i.test(message)) {
+      const isDailyQuota = /per day|daily|quota/i.test(message);
       res.status(429).json({
-        error: 'Limite temporário de traduções atingido. Aguarde alguns segundos e tente novamente.',
+        error: isDailyQuota
+          ? 'Cota diária gratuita da API atingida. Aguarde a renovação ou selecione uma chave com faturamento em Settings > Secrets.'
+          : 'Limite temporário de traduções atingido. Aguarde alguns segundos e tente novamente.',
       });
       return;
     }

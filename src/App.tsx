@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   FileUp,
   Languages,
   Loader2,
+  MessageSquare,
   Minimize2,
   RotateCcw,
   Search,
   Square,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -42,13 +47,50 @@ import {
 import { HexViewer } from './components/HexViewer';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { ExportModal } from './components/ExportModal';
+import { CommunityHub } from './components/CommunityHub';
+import { LineCollabModal } from './components/LineCollabModal';
+import { GoogleBatchModal } from './components/GoogleBatchModal';
+import {
+  translateBatchWithGoogle,
+  type TranslateEngine,
+} from './lib/externalTranslate';
+import {
+  REVIEW_STATUS_LABELS,
+  buildCommunityPack,
+  ensureCollabMeta,
+  loadCollabMap,
+  loadGlossary,
+  loadProfiles,
+  loadTranslationMemory,
+  loadTranslatorName,
+  nextReviewStatus,
+  recordMemoryEntries,
+  saveCollabMap,
+  saveGlossary,
+  saveProfiles,
+  saveTranslationMemory,
+  saveTranslatorName,
+  triggerJsonDownload,
+  type CommunityGlossaryTerm,
+  type CommunityProjectPack,
+  type GameProfile,
+  type LineCollabMeta,
+  type TranslationMemoryEntry,
+} from './lib/communityStore';
 
-type ActiveTab = 'strings' | 'hex' | 'diagnostics';
-type StatusFilter = 'all' | 'pending' | 'translated' | 'overflow';
+type ActiveTab = 'strings' | 'hex' | 'diagnostics' | 'community';
+type StatusFilter = 'all' | 'pending' | 'translated' | 'reviewed' | 'approved' | 'overflow';
 type BinaryScanMode = SupportedEncoding | 'auto-multi';
 
+type SpeedMode = 'balanced' | 'fast' | 'turbo';
+type WorkspaceMode = 'ai' | 'google' | 'manual';
+
 const PAGE_SIZE = 25;
-const BATCH_SIZE = 20;
+const SPEED_CONFIGS: Record<SpeedMode, { label: string; batchSize: number; workers: number }> = {
+  balanced: { label: 'Equilibrado (2×25)', batchSize: 25, workers: 2 },
+  fast: { label: 'Rápido (3×35)', batchSize: 35, workers: 3 },
+  turbo: { label: 'Turbo (4×40)', batchSize: 40, workers: 4 },
+};
 
 interface AutoProgress {
   active: boolean;
@@ -57,12 +99,15 @@ interface AutoProgress {
   total: number;
   shortenedFixed: number;
   stillOverflow: number;
+  startedAt: number;
+  stopping?: boolean;
 }
 
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const cancelAutoRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const skipNextExtractRef = useRef(false);
 
   const [rawData, setRawData] = useState<Uint8Array | null>(null);
@@ -83,7 +128,40 @@ export default function App() {
   const [filterNoise, setFilterNoise] = useState(true);
   const [onlyNullTerminated, setOnlyNullTerminated] = useState(false);
   const [stripAccents, setStripAccents] = useState(false);
-  const [strictLimit, setStrictLimit] = useState(true);
+  const [strictLimit, setStrictLimit] = useState(false);
+  const [keepOriginalIfOver, setKeepOriginalIfOver] = useState(false);
+  const [speedMode, setSpeedMode] = useState<SpeedMode>(() => {
+    try {
+      const saved = localStorage.getItem('bintext:speed');
+      if (saved === 'balanced' || saved === 'fast' || saved === 'turbo') return saved;
+    } catch {
+      // ignore
+    }
+    return 'fast';
+  });
+  const [translateEngine, setTranslateEngine] = useState<TranslateEngine>(() => {
+    try {
+      const saved = localStorage.getItem('bintext:engine');
+      if (saved === 'gemini' || saved === 'google' || saved === 'google-hybrid') return saved;
+    } catch {
+      // ignore
+    }
+    return 'gemini';
+  });
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => {
+    try {
+      const savedMode = localStorage.getItem('bintext:mode');
+      if (savedMode === 'ai' || savedMode === 'google' || savedMode === 'manual') return savedMode;
+      const savedEng = localStorage.getItem('bintext:engine');
+      if (savedEng === 'google' || savedEng === 'google-hybrid') return 'google';
+    } catch {
+      // ignore
+    }
+    return 'ai';
+  });
+  const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
+  const rowTextareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -99,9 +177,37 @@ export default function App() {
   const [selectedForHex, setSelectedForHex] = useState<StructuredEntry | null>(null);
   const [hexJumpOffset, setHexJumpOffset] = useState<number | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [showClearModal, setShowClearModal] = useState(false);
+  const [showGoogleModal, setShowGoogleModal] = useState(false);
+  const [clearMemoryToo, setClearMemoryToo] = useState(false);
+  const [clearCollabToo, setClearCollabToo] = useState(false);
+
+  // Community / collaboration state (local-first + shareable JSON packs)
+  const [translatorName, setTranslatorName] = useState<string>(() => loadTranslatorName());
+  const [profiles, setProfiles] = useState<GameProfile[]>(() => loadProfiles());
+  const [glossary, setGlossary] = useState<CommunityGlossaryTerm[]>(() => loadGlossary());
+  const [memory, setMemory] = useState<Record<string, TranslationMemoryEntry>>(() =>
+    loadTranslationMemory()
+  );
+  const [collabMap, setCollabMap] = useState<Record<string, LineCollabMeta>>({});
+  const [collabModalEntry, setCollabModalEntry] = useState<StructuredEntry | null>(null);
 
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+
+  const byteStatsCacheRef = useRef<
+    Map<
+      string,
+      {
+        translation: string;
+        encoding: SupportedEncoding;
+        byteLength: number;
+        stripAccents: boolean;
+        original: string;
+        stat: { used: number; diff: number; unmappable: boolean; missing: string[] };
+      }
+    >
+  >(new Map());
 
   const isBinary = fileFormat === 'binary';
 
@@ -185,9 +291,17 @@ export default function App() {
     [loadTranslationsFromStorage]
   );
 
+  const stopAutoProcess = useCallback(() => {
+    cancelAutoRef.current = true;
+    abortControllerRef.current?.abort();
+    setAutoProgress((prev) => (prev ? { ...prev, stopping: true } : prev));
+  }, []);
+
   const loadGameBuffer = useCallback(
     (fileName: string, buffer: Uint8Array, decompressedFlag = false) => {
       cancelAutoRef.current = true;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
       setAutoProgress(null);
       setBannerError(null);
       setBannerNotice(null);
@@ -202,6 +316,12 @@ export default function App() {
       setStatusFilter('all');
       setSelectedForHex(null);
       setHexJumpOffset(0);
+
+      setCollabMap(loadCollabMap(fileAnalysis.fingerprint));
+      setCollabModalEntry(null);
+      setShowClearModal(false);
+      setShowGoogleModal(false);
+      byteStatsCacheRef.current.clear();
 
       // First try universal text/structured formats (JSON, XML, CSV, TSV, PO, INI, RPY, SRT, TXT)
       const structured = parseStructuredGameFile(fileName, buffer);
@@ -230,8 +350,11 @@ export default function App() {
       setStructuredResult(null);
       const defaultMode: BinaryScanMode =
         fileAnalysis.detectedEncoding === 'utf16be' ? 'utf16be' : 'auto-multi';
-      skipNextExtractRef.current = true;
-      setEncodingMode(defaultMode);
+      // Only skip the re-extract effect if setEncodingMode will actually trigger a change
+      if (defaultMode !== encodingMode) {
+        skipNextExtractRef.current = true;
+        setEncodingMode(defaultMode);
+      }
 
       const merged = runBinaryExtraction(
         buffer,
@@ -253,7 +376,7 @@ export default function App() {
         setActiveTab('strings');
       }
     },
-    [filterNoise, loadTranslationsFromStorage, minLength, onlyNullTerminated, runBinaryExtraction]
+    [encodingMode, filterNoise, loadTranslationsFromStorage, minLength, onlyNullTerminated, runBinaryExtraction]
   );
 
   const handleFilePicked = useCallback(
@@ -322,27 +445,266 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [analysis, strings, saveTranslationsToStorage]);
 
-  const updateTranslation = useCallback((id: string, value: string) => {
-    setStrings((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, translation: value } : item))
-    );
+  // Persist collaboration metadata gently to localStorage
+  useEffect(() => {
+    if (!analysis) return;
+    const timer = setTimeout(() => {
+      saveCollabMap(analysis.fingerprint, collabMap);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [analysis, collabMap]);
+
+  const handleChangeTranslatorName = useCallback((name: string) => {
+    setTranslatorName(name);
+    saveTranslatorName(name);
   }, []);
 
+  const handleUpdateProfiles = useCallback((next: GameProfile[]) => {
+    setProfiles(next);
+    saveProfiles(next);
+  }, []);
+
+  const handleUpdateGlossary = useCallback((next: CommunityGlossaryTerm[]) => {
+    setGlossary(next);
+    saveGlossary(next);
+  }, []);
+
+  const handleUpdateMemory = useCallback((next: Record<string, TranslationMemoryEntry>) => {
+    setMemory(next);
+    saveTranslationMemory(next);
+  }, []);
+
+  const handleUpdateCollabMeta = useCallback(
+    (id: string, next: LineCollabMeta) => {
+      setCollabMap((prev) => ({ ...prev, [id]: next }));
+      if (next.status === 'approved') {
+        const entry = strings.find((s) => s.id === id);
+        if (entry && entry.translation.trim()) {
+          setMemory((prevMem) => {
+            const updated = recordMemoryEntries(
+              prevMem,
+              [{ original: entry.original, translation: entry.translation }],
+              next.author || translatorName || 'Anônimo',
+              analysis?.fileName
+            );
+            saveTranslationMemory(updated);
+            return updated;
+          });
+        }
+      }
+    },
+    [analysis?.fileName, strings, translatorName]
+  );
+
+  const updateTranslation = useCallback(
+    (id: string, value: string, explicitAuthor?: string) => {
+      setStrings((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, translation: value } : item))
+      );
+      const author = explicitAuthor || translatorName.trim();
+      if (author || !value.trim()) {
+        setCollabMap((prev) => {
+          const cur = ensureCollabMeta(prev[id], value.trim().length > 0);
+          return {
+            ...prev,
+            [id]: {
+              ...cur,
+              status: value.trim()
+                ? cur.status === 'pending'
+                  ? 'translated'
+                  : cur.status
+                : 'pending',
+              author: value.trim() ? author || cur.author : cur.author,
+              updatedAt: Date.now(),
+            },
+          };
+        });
+      }
+    },
+    [translatorName]
+  );
+
+  const handleCycleStatus = useCallback(
+    (entry: StructuredEntry) => {
+      const cur = ensureCollabMeta(collabMap[entry.id], entry.translation.trim().length > 0);
+      const nextStatus = nextReviewStatus(cur.status);
+      handleUpdateCollabMeta(entry.id, {
+        ...cur,
+        status: nextStatus,
+        author: cur.author || translatorName.trim() || 'Anônimo',
+        updatedAt: Date.now(),
+      });
+    },
+    [collabMap, handleUpdateCollabMeta, translatorName]
+  );
+
+  const handleApplyProfile = useCallback(
+    (profile: GameProfile) => {
+      if (isBinary) {
+        setEncodingMode(profile.encodingMode);
+        setMinLength(profile.minLength);
+        setFilterNoise(profile.filterNoise);
+        setOnlyNullTerminated(profile.onlyNullTerminated);
+      }
+      setStripAccents(profile.stripAccents);
+      setStrictLimit(profile.strictLimit);
+      setKeepOriginalIfOver(profile.keepOriginalIfOver);
+      if (profile.gameContext) setGameContext(profile.gameContext);
+      setBannerNotice(`Perfil "${profile.gameName}" aplicado.`);
+      if (rawData && analysis) setActiveTab('strings');
+    },
+    [analysis, isBinary, rawData]
+  );
+
+  const handleApplyMemoryToFile = useCallback(() => {
+    let applied = 0;
+    const authorUpdates: Record<string, LineCollabMeta> = {};
+    const updated = strings.map((s) => {
+      if (s.translation.trim()) return s;
+      const hit = memory[s.original.trim()];
+      if (!hit) return s;
+      applied++;
+      const cur = ensureCollabMeta(collabMap[s.id], true);
+      authorUpdates[s.id] = {
+        ...cur,
+        status: 'translated',
+        author: hit.author || cur.author || 'Memória',
+        updatedAt: Date.now(),
+      };
+      return { ...s, translation: hit.translation };
+    });
+    if (applied > 0) {
+      setStrings(updated);
+      setCollabMap((prev) => ({ ...prev, ...authorUpdates }));
+    }
+    return applied;
+  }, [collabMap, memory, strings]);
+
+  const handleSaveCurrentToMemory = useCallback(() => {
+    const items = strings
+      .filter((s) => s.translation.trim() && s.translation !== s.original)
+      .map((s) => ({ original: s.original, translation: s.translation }));
+    if (items.length === 0) return 0;
+    const updated = recordMemoryEntries(
+      memory,
+      items,
+      translatorName || 'Anônimo',
+      analysis?.fileName
+    );
+    setMemory(updated);
+    saveTranslationMemory(updated);
+    return items.length;
+  }, [analysis?.fileName, memory, strings, translatorName]);
+
+  const handleExportCommunityPack = useCallback(() => {
+    if (!analysis) return;
+    const pack = buildCommunityPack({
+      fileName: analysis.fileName,
+      author: translatorName || 'Anônimo',
+      glossary,
+      strings,
+      collab: collabMap,
+    });
+    const base = analysis.fileName.replace(/\.[^.]+$/, '');
+    triggerJsonDownload(`${base}_pacote_equipe.json`, pack);
+    setBannerNotice(`Pacote colaborativo salvo (${pack.entries.length} entradas).`);
+  }, [analysis, collabMap, glossary, strings, translatorName]);
+
+  const handleImportCommunityPack = useCallback(
+    (pack: CommunityProjectPack) => {
+      const byId = new Map<string, CommunityProjectPack['entries'][number]>();
+      const byOrig = new Map<string, CommunityProjectPack['entries'][number]>();
+      for (const e of pack.entries) {
+        if (!e) continue;
+        if (typeof e.id === 'string') byId.set(e.id, e);
+        if (typeof e.original === 'string') byOrig.set(e.original, e);
+      }
+
+      let applied = 0;
+      const nextCollab = { ...collabMap };
+      const updated = strings.map((s) => {
+        const inc = byId.get(s.id) ?? byOrig.get(s.original);
+        if (!inc) return s;
+        applied++;
+        const cur = ensureCollabMeta(nextCollab[s.id], Boolean(s.translation.trim() || inc.translation.trim()));
+        const mergedComments = [...cur.comments];
+        const existingCommentIds = new Set(mergedComments.map((c) => c.id));
+        for (const c of inc.comments || []) {
+          if (!existingCommentIds.has(c.id)) mergedComments.push(c);
+        }
+        const mergedSuggestions = [...cur.suggestions];
+        const existingSugIds = new Set(mergedSuggestions.map((sg) => sg.id));
+        for (const sg of inc.suggestions || []) {
+          if (!existingSugIds.has(sg.id)) mergedSuggestions.push(sg);
+        }
+        nextCollab[s.id] = {
+          status: inc.status || cur.status,
+          author: inc.author || cur.author || pack.author,
+          updatedAt: Math.max(cur.updatedAt || 0, inc.updatedAt || 0) || Date.now(),
+          comments: mergedComments,
+          suggestions: mergedSuggestions,
+        };
+        return inc.translation ? { ...s, translation: inc.translation } : s;
+      });
+
+      if (applied > 0) {
+        setStrings(updated);
+        setCollabMap(nextCollab);
+      }
+      if (Array.isArray(pack.glossary) && pack.glossary.length > 0) {
+        const mergedGlossary = new Map<string, CommunityGlossaryTerm>();
+        glossary.forEach((g) => mergedGlossary.set(g.source.toLowerCase(), g));
+        pack.glossary.forEach((g) => {
+          if (g && typeof g.source === 'string') {
+            mergedGlossary.set(g.source.toLowerCase(), g);
+          }
+        });
+        handleUpdateGlossary(Array.from(mergedGlossary.values()));
+      }
+      setBannerNotice(`Pacote mesclado: ${applied} entradas atualizadas.`);
+      setActiveTab('strings');
+    },
+    [collabMap, glossary, handleUpdateGlossary, strings]
+  );
+
+  // Incremental byte stats cache: editing 1 row only recomputes 1 row (fast even at 12,000 lines!)
   const byteStatsById = useMemo(() => {
+    const cache = byteStatsCacheRef.current;
     const map = new Map<
       string,
       { used: number; diff: number; unmappable: boolean; missing: string[] }
     >();
     for (const s of strings) {
       if (!s.translation) continue;
+      const prev = cache.get(s.id);
+      if (
+        prev &&
+        prev.translation === s.translation &&
+        prev.encoding === s.encoding &&
+        prev.byteLength === s.byteLength &&
+        prev.stripAccents === stripAccents &&
+        prev.original === s.original
+      ) {
+        map.set(s.id, prev.stat);
+        continue;
+      }
       const encoded = encodeString(s.translation, s.encoding, stripAccents);
       const used = encoded.bytes.length;
-      map.set(s.id, {
+      const stat = {
         used,
         diff: used - s.byteLength,
         unmappable: encoded.unmappable,
         missing: findMissingPlaceholders(s.original, s.translation),
+      };
+      cache.set(s.id, {
+        translation: s.translation,
+        encoding: s.encoding,
+        byteLength: s.byteLength,
+        stripAccents,
+        original: s.original,
+        stat,
       });
+      map.set(s.id, stat);
     }
     return map;
   }, [strings, stripAccents]);
@@ -351,6 +713,8 @@ export default function App() {
     let translated = 0;
     let pending = 0;
     let overflow = 0;
+    let reviewed = 0;
+    let approved = 0;
     for (const s of strings) {
       if (s.translation && s.translation.trim() !== '') {
         translated++;
@@ -359,15 +723,20 @@ export default function App() {
       } else {
         pending++;
       }
+      const meta = collabMap[s.id];
+      if (meta?.status === 'reviewed') reviewed++;
+      if (meta?.status === 'approved') approved++;
     }
-    return { total: strings.length, translated, pending, overflow };
-  }, [strings, byteStatsById]);
+    return { total: strings.length, translated, pending, overflow, reviewed, approved };
+  }, [strings, byteStatsById, collabMap]);
 
   const filteredStrings = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return strings.filter((s) => {
       if (statusFilter === 'pending' && s.translation.trim() !== '') return false;
       if (statusFilter === 'translated' && s.translation.trim() === '') return false;
+      if (statusFilter === 'reviewed' && collabMap[s.id]?.status !== 'reviewed') return false;
+      if (statusFilter === 'approved' && collabMap[s.id]?.status !== 'approved') return false;
       if (statusFilter === 'overflow') {
         const st = byteStatsById.get(s.id);
         if (!st || st.diff <= 0) return false;
@@ -380,7 +749,7 @@ export default function App() {
       }
       return true;
     });
-  }, [strings, statusFilter, searchQuery, byteStatsById, isBinary]);
+  }, [strings, statusFilter, searchQuery, byteStatsById, collabMap, isBinary]);
 
   const totalPages = Math.max(1, Math.ceil(filteredStrings.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages - 1);
@@ -401,110 +770,238 @@ export default function App() {
       }>,
       opts: { shortenMode?: boolean; encoding?: string } = {}
     ): Promise<Map<string, string>> => {
-      const res = await fetch('/api/translate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          strings: items,
-          targetLang: 'Português do Brasil (pt-BR)',
-          gameContext: gameContext.trim(),
-          stripAccents,
-          strictLimit,
-          shortenMode: Boolean(opts.shortenMode),
-          encoding: opts.encoding || 'utf8',
-        }),
-      });
+      const waitAbortable = (ms: number, signal?: AbortSignal) =>
+        new Promise<void>((resolve) => {
+          if (signal?.aborted || cancelAutoRef.current) {
+            resolve();
+            return;
+          }
+          const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          }, ms);
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || 'Falha ao traduzir.');
+      const signal = abortControllerRef.current?.signal;
+
+      // Use browser-side Google Translate when selected (never for shortenMode, which requires AI)
+      if (!opts.shortenMode && translateEngine !== 'gemini') {
+        if (cancelAutoRef.current || signal?.aborted) {
+          throw new DOMException('Operação cancelada pelo usuário.', 'AbortError');
+        }
+        return await translateBatchWithGoogle(items, { glossary, signal, targetLang: 'pt' });
       }
 
-      const returned: Array<{ id: string; translation: string }> = data.translations || [];
-      const map = new Map<string, string>();
-      for (const r of returned) {
-        if (r && typeof r.id === 'string' && typeof r.translation === 'string') {
-          map.set(r.id, r.translation);
+      let lastErr: Error | null = null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (cancelAutoRef.current || signal?.aborted) {
+          throw new DOMException('Operação cancelada pelo usuário.', 'AbortError');
+        }
+        try {
+          const res = await fetch('/api/translate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal,
+            body: JSON.stringify({
+              strings: items,
+              targetLang: 'Português do Brasil (pt-BR)',
+              gameContext: gameContext.trim(),
+              stripAccents,
+              strictLimit: opts.shortenMode ? true : strictLimit,
+              shortenMode: Boolean(opts.shortenMode),
+              encoding: opts.encoding || 'utf8',
+              glossary: glossary.length > 0
+                ? glossary.map((g) => ({
+                    source: g.source,
+                    target: g.target,
+                    doNotTranslate: g.doNotTranslate,
+                  }))
+                : undefined,
+            }),
+          });
+
+          if (cancelAutoRef.current || signal?.aborted) {
+            throw new DOMException('Operação cancelada pelo usuário.', 'AbortError');
+          }
+
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const msg = data?.error || `Erro HTTP ${res.status}`;
+            const isHardQuota = /Cota diária|Settings > Secrets|401|403/i.test(msg);
+            if (!isHardQuota && (res.status === 429 || res.status >= 500) && attempt < 1) {
+              await waitAbortable(res.status === 429 ? 1500 : 800, signal);
+              lastErr = new Error(msg);
+              continue;
+            }
+            throw new Error(msg);
+          }
+
+          const returned: Array<{ id: string; translation: string }> = data.translations || [];
+          const map = new Map<string, string>();
+          for (const r of returned) {
+            if (r && typeof r.id === 'string' && typeof r.translation === 'string') {
+              map.set(r.id, r.translation);
+            }
+          }
+          return map;
+        } catch (err) {
+          if (
+            cancelAutoRef.current ||
+            signal?.aborted ||
+            (err instanceof Error && err.name === 'AbortError')
+          ) {
+            throw new DOMException('Operação cancelada pelo usuário.', 'AbortError');
+          }
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          const isFatal = /Chave da API|Cota diária|Settings > Secrets|Limite temporário|429|401|403/i.test(lastErr.message);
+          if (attempt < 1 && !isFatal) {
+            await waitAbortable(800, signal);
+            continue;
+          }
+          throw lastErr;
         }
       }
-      return map;
+
+      throw lastErr || new Error('Falha ao traduzir.');
     },
-    [gameContext, stripAccents, strictLimit]
+    [gameContext, glossary, stripAccents, strictLimit, translateEngine]
   );
 
-  // Shorten a set of overflowing entries using targeted AI rewrite (up to 2 passes)
+  // Shorten overflowing entries using deduplication + parallel AI workers (up to 2 passes)
   const runShortenPass = useCallback(
     async (
       entries: StructuredEntry[],
-      currentTranslations: Map<string, string>
+      currentTranslations: Map<string, string>,
+      onProgress?: (done: number, total: number, fixedSoFar: number) => void
     ): Promise<{ fixed: number; remaining: StructuredEntry[] }> => {
+      const { batchSize, workers } = SPEED_CONFIGS[speedMode];
       let fixed = 0;
       let toFix = entries.filter((e) => {
         const trans = currentTranslations.get(e.id) ?? e.translation;
         if (!trans) return false;
         return encodeString(trans, e.encoding, stripAccents).bytes.length > e.byteLength;
       });
+      const initialTotal = toFix.length;
 
       for (let attempt = 0; attempt < 2 && toFix.length > 0; attempt++) {
         if (cancelAutoRef.current) break;
-        const stillOverflow: StructuredEntry[] = [];
 
-        for (let i = 0; i < toFix.length; i += BATCH_SIZE) {
-          if (cancelAutoRef.current) break;
-          const chunk = toFix.slice(i, i + BATCH_SIZE);
-          const payload = chunk.map((e) => {
-            const cur = currentTranslations.get(e.id) ?? e.translation;
-            return {
-              id: e.id,
-              text: e.original,
-              maxBytes: e.byteLength,
-              currentTranslation: cur,
-              currentBytes: encodeString(cur, e.encoding, stripAccents).bytes.length,
-            };
-          });
-
-          const encHint = chunk[0]?.encoding || 'utf8';
-          const shortenedMap = await callTranslateApi(payload, {
-            shortenMode: true,
-            encoding: encHint,
-          });
-
-          const updates = new Map<string, string>();
-          for (const entry of chunk) {
-            const candidate = shortenedMap.get(entry.id);
-            const prev = currentTranslations.get(entry.id) ?? entry.translation;
-            if (!candidate) {
-              stillOverflow.push(entry);
-              continue;
-            }
-            const prevLen = encodeString(prev, entry.encoding, stripAccents).bytes.length;
-            const newLen = encodeString(candidate, entry.encoding, stripAccents).bytes.length;
-            if (newLen < prevLen) {
-              currentTranslations.set(entry.id, candidate);
-              updates.set(entry.id, candidate);
-              if (newLen <= entry.byteLength) {
-                fixed++;
-              } else {
-                stillOverflow.push(entry);
-              }
-            } else {
-              stillOverflow.push(entry);
-            }
-          }
-
-          if (updates.size > 0) {
-            setStrings((prev) =>
-              prev.map((s) => (updates.has(s.id) ? { ...s, translation: updates.get(s.id)! } : s))
-            );
-          }
+        // Group identical (original + current translation + byte limit + encoding) so duplicates run once
+        const groups = new Map<string, StructuredEntry[]>();
+        for (const e of toFix) {
+          const cur = currentTranslations.get(e.id) ?? e.translation;
+          const key = `${e.original}\0${cur}\0${e.byteLength}\0${e.encoding}`;
+          const list = groups.get(key);
+          if (list) list.push(e);
+          else groups.set(key, [e]);
         }
 
+        const reps = Array.from(groups.values()).map((g) => g[0]);
+        const chunks: StructuredEntry[][] = [];
+        for (let i = 0; i < reps.length; i += batchSize) {
+          chunks.push(reps.slice(i, i + batchSize));
+        }
+
+        const stillOverflow: StructuredEntry[] = [];
+        let processedInPass = 0;
+        let nextIdx = 0;
+        let firstErr: unknown = null;
+
+        const runShortenWorker = async () => {
+          while (!cancelAutoRef.current && !firstErr) {
+            const idx = nextIdx++;
+            if (idx >= chunks.length) break;
+            const chunk = chunks[idx];
+            const payload = chunk.map((e) => {
+              const cur = currentTranslations.get(e.id) ?? e.translation;
+              return {
+                id: e.id,
+                text: e.original,
+                maxBytes: e.byteLength,
+                currentTranslation: cur,
+                currentBytes: encodeString(cur, e.encoding, stripAccents).bytes.length,
+              };
+            });
+
+            const encHint = chunk[0]?.encoding || 'utf8';
+            let shortenedMap: Map<string, string>;
+            try {
+              shortenedMap = await callTranslateApi(payload, {
+                shortenMode: true,
+                encoding: encHint,
+              });
+            } catch (err) {
+              if (
+                cancelAutoRef.current ||
+                (err instanceof Error && err.name === 'AbortError')
+              ) {
+                break;
+              }
+              firstErr = err;
+              break;
+            }
+
+            if (cancelAutoRef.current) break;
+
+            const updates = new Map<string, string>();
+            let chunkMembersCount = 0;
+
+            for (const rep of chunk) {
+              const cur = currentTranslations.get(rep.id) ?? rep.translation;
+              const key = `${rep.original}\0${cur}\0${rep.byteLength}\0${rep.encoding}`;
+              const group = groups.get(key) || [rep];
+              chunkMembersCount += group.length;
+              const candidate = shortenedMap.get(rep.id);
+              if (!candidate) {
+                stillOverflow.push(...group);
+                continue;
+              }
+              const prevLen = encodeString(cur, rep.encoding, stripAccents).bytes.length;
+              const newLen = encodeString(candidate, rep.encoding, stripAccents).bytes.length;
+              if (newLen < prevLen) {
+                for (const member of group) {
+                  currentTranslations.set(member.id, candidate);
+                  updates.set(member.id, candidate);
+                  if (newLen <= member.byteLength) fixed++;
+                  else stillOverflow.push(member);
+                }
+              } else {
+                stillOverflow.push(...group);
+              }
+            }
+
+            if (updates.size > 0) {
+              setStrings((prev) =>
+                prev.map((s) => (updates.has(s.id) ? { ...s, translation: updates.get(s.id)! } : s))
+              );
+            }
+
+            processedInPass += chunkMembersCount;
+            onProgress?.(
+              attempt === 0 ? Math.min(processedInPass, initialTotal) : initialTotal,
+              initialTotal,
+              fixed
+            );
+          }
+        };
+
+        const workerCount = Math.min(workers, chunks.length);
+        await Promise.all(Array.from({ length: workerCount }, () => runShortenWorker()));
+
+        if (firstErr && !cancelAutoRef.current) throw firstErr;
+        if (cancelAutoRef.current) return { fixed, remaining: toFix };
         toFix = stillOverflow;
       }
 
       return { fixed, remaining: toFix };
     },
-    [callTranslateApi, stripAccents]
+    [callTranslateApi, speedMode, stripAccents]
   );
 
   // Translate single item or current page
@@ -533,22 +1030,64 @@ export default function App() {
           { encoding: encHint }
         );
 
-        setStrings((prev) =>
-          prev.map((s) => (map.has(s.id) ? { ...s, translation: map.get(s.id)! } : s))
-        );
-
-        if (strictLimit) {
+        const shouldAutoShorten = strictLimit && translateEngine !== 'google';
+        if (shouldAutoShorten) {
+          setStrings((prev) =>
+            prev.map((s) => (map.has(s.id) ? { ...s, translation: map.get(s.id)! } : s))
+          );
           cancelAutoRef.current = false;
           const { fixed, remaining } = await runShortenPass(items, map);
-          if (items.length > 1) {
+          let keptOriginal = 0;
+          if (keepOriginalIfOver && remaining.length > 0) {
+            const revertIds = new Set(remaining.map((r) => r.id));
+            setStrings((prev) =>
+              prev.map((s) => (revertIds.has(s.id) ? { ...s, translation: '' } : s))
+            );
+            keptOriginal = remaining.length;
+          }
+          if (items.length > 1 || keptOriginal > 0) {
+            const stillOver = keepOriginalIfOver ? 0 : remaining.length;
             setBannerNotice(
-              `${map.size} traduzidas${fixed > 0 ? ` · ${fixed} encurtadas para caber` : ''}${
-                remaining.length > 0 ? ` · ${remaining.length} ainda acima do limite` : ''
+              `${Math.max(0, map.size - keptOriginal)} traduzidas${
+                fixed > 0 ? ` · ${fixed} encurtadas para caber` : ''
+              }${keptOriginal > 0 ? ` · ${keptOriginal} mantidas no original (passaram do limite)` : ''}${
+                stillOver > 0 ? ` · ${stillOver} ainda acima do limite` : ''
               }.`
             );
           }
-        } else if (map.size > 0 && items.length > 1) {
-          setBannerNotice(`${map.size} strings traduzidas nesta página.`);
+        } else if (keepOriginalIfOver) {
+          const filteredMap = new Map<string, string>();
+          let keptOriginal = 0;
+          for (const item of items) {
+            const val = map.get(item.id);
+            if (val === undefined) continue;
+            const len = encodeString(val, item.encoding, stripAccents).bytes.length;
+            if (len > item.byteLength) keptOriginal++;
+            else filteredMap.set(item.id, val);
+          }
+          if (filteredMap.size > 0) {
+            setStrings((prev) =>
+              prev.map((s) =>
+                filteredMap.has(s.id) ? { ...s, translation: filteredMap.get(s.id)! } : s
+              )
+            );
+          }
+          if (items.length > 1) {
+            setBannerNotice(
+              `${filteredMap.size} strings traduzidas nesta página${
+                keptOriginal > 0 ? ` · ${keptOriginal} mantidas no original (passaram do limite)` : ''
+              }.`
+            );
+          } else if (keptOriginal > 0) {
+            setBannerNotice('Tradução descartada por passar do limite; texto original mantido.');
+          }
+        } else {
+          setStrings((prev) =>
+            prev.map((s) => (map.has(s.id) ? { ...s, translation: map.get(s.id)! } : s))
+          );
+          if (map.size > 0 && items.length > 1) {
+            setBannerNotice(`${map.size} strings traduzidas nesta página.`);
+          }
         }
       } catch (err: unknown) {
         setBannerError(
@@ -563,7 +1102,7 @@ export default function App() {
         if (items.length > 1) setIsTranslatingBatch(false);
       }
     },
-    [callTranslateApi, runShortenPass, strictLimit]
+    [callTranslateApi, runShortenPass, strictLimit, keepOriginalIfOver, stripAccents, translateEngine]
   );
 
   // Auto-translate ALL pending entries across entire file, strictly respecting original limits
@@ -574,7 +1113,14 @@ export default function App() {
       return;
     }
 
+    const isGoogleMode = translateEngine !== 'gemini';
+    const { batchSize, workers } = isGoogleMode
+      ? { batchSize: 20, workers: 1 }
+      : SPEED_CONFIGS[speedMode];
+    const startedAt = Date.now();
     cancelAutoRef.current = false;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = new AbortController();
     setBannerError(null);
     setBannerNotice(null);
     setAutoProgress({
@@ -584,19 +1130,88 @@ export default function App() {
       total: targetList.length,
       shortenedFixed: 0,
       stillOverflow: 0,
+      startedAt,
     });
 
     const latestMap = new Map<string, string>();
     const overflowCandidates: StructuredEntry[] = [];
     let completed = 0;
+    let reusedCount = 0;
+    let keptOriginalCount = 0;
 
-    try {
-      for (let i = 0; i < targetList.length; i += BATCH_SIZE) {
-        if (cancelAutoRef.current) break;
-        const chunk = targetList.slice(i, i + BATCH_SIZE);
-        const encHint = chunk[0]?.encoding || 'utf8';
+    // 1. Seed deduplication cache from saved Translation Memory AND already-translated strings
+    const textCache = new Map<string, string>();
+    for (const m of Object.values(memory)) {
+      if (m.original && m.translation) textCache.set(m.original, m.translation);
+    }
+    for (const s of strings) {
+      if (s.translation && s.translation.trim() !== '') {
+        textCache.set(s.original, s.translation);
+      }
+    }
 
-        const map = await callTranslateApi(
+    // 2. Group pending strings by identical original text so duplicates are translated only once
+    const instantUpdates = new Map<string, string>();
+    const uniqueGroups = new Map<string, StructuredEntry[]>();
+    let cachedInstantDone = 0;
+
+    for (const item of targetList) {
+      const cached = textCache.get(item.original);
+      if (cached !== undefined) {
+        const len = encodeString(cached, item.encoding, stripAccents).bytes.length;
+        if (keepOriginalIfOver && !strictLimit && len > item.byteLength) {
+          keptOriginalCount++;
+        } else {
+          instantUpdates.set(item.id, cached);
+          latestMap.set(item.id, cached);
+          reusedCount++;
+          if (len > item.byteLength) overflowCandidates.push(item);
+        }
+        cachedInstantDone++;
+      } else {
+        const list = uniqueGroups.get(item.original);
+        if (list) list.push(item);
+        else uniqueGroups.set(item.original, [item]);
+      }
+    }
+
+    if (cachedInstantDone > 0) {
+      if (instantUpdates.size > 0) {
+        setStrings((prev) =>
+          prev.map((s) => (instantUpdates.has(s.id) ? { ...s, translation: instantUpdates.get(s.id)! } : s))
+        );
+      }
+      completed += cachedInstantDone;
+      setAutoProgress({
+        active: true,
+        phase: 'translating',
+        done: completed,
+        total: targetList.length,
+        shortenedFixed: 0,
+        stillOverflow: overflowCandidates.length,
+        startedAt,
+      });
+    }
+
+    const representatives = Array.from(uniqueGroups.values()).map((g) => g[0]);
+    const chunks: StructuredEntry[][] = [];
+    for (let i = 0; i < representatives.length; i += batchSize) {
+      chunks.push(representatives.slice(i, i + batchSize));
+    }
+
+    let nextChunkIdx = 0;
+    let firstError: unknown = null;
+
+    let failedCount = 0;
+
+    // Resiliently translate a chunk; if it fails (e.g. truncated JSON), split in half and retry
+    const translateChunkResilient = async (
+      chunk: StructuredEntry[]
+    ): Promise<Map<string, string>> => {
+      if (cancelAutoRef.current) return new Map();
+      const encHint = chunk[0]?.encoding || 'utf8';
+      try {
+        return await callTranslateApi(
           chunk.map((item) => ({
             id: item.id,
             text: item.original,
@@ -604,59 +1219,162 @@ export default function App() {
           })),
           { encoding: encHint }
         );
-
-        map.forEach((val, key) => {
-          latestMap.set(key, val);
-          const orig = chunk.find((c) => c.id === key);
-          if (orig && strictLimit) {
-            const len = encodeString(val, orig.encoding, stripAccents).bytes.length;
-            if (len > orig.byteLength) overflowCandidates.push(orig);
-          }
-        });
-
-        setStrings((prev) =>
-          prev.map((s) => (map.has(s.id) ? { ...s, translation: map.get(s.id)! } : s))
-        );
-
-        completed += chunk.length;
-        setAutoProgress({
-          active: true,
-          phase: 'translating',
-          done: completed,
-          total: targetList.length,
-          shortenedFixed: 0,
-          stillOverflow: overflowCandidates.length,
-        });
+      } catch (err) {
+        if (
+          cancelAutoRef.current ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          return new Map();
+        }
+        // Hard auth, quota, rate-limit, or Google block errors must stop immediately instead of splitting down to 1 item
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          /Chave da API|Cota diária|Settings > Secrets|Limite temporário|Google Tradutor|bloqueou|CAPTCHA|Google Web|429|401|403/i.test(
+            msg
+          )
+        ) {
+          throw err;
+        }
+        if (chunk.length <= 1) {
+          failedCount += chunk.length;
+          return new Map();
+        }
+        const mid = Math.ceil(chunk.length / 2);
+        const left = await translateChunkResilient(chunk.slice(0, mid));
+        if (cancelAutoRef.current) return left;
+        const right = await translateChunkResilient(chunk.slice(mid));
+        const merged = new Map<string, string>(left);
+        right.forEach((v, k) => merged.set(k, v));
+        return merged;
       }
+    };
+
+    const runWorker = async () => {
+      while (!cancelAutoRef.current && !firstError) {
+        const idx = nextChunkIdx++;
+        if (idx >= chunks.length) break;
+        const chunk = chunks[idx];
+
+        try {
+          const map = await translateChunkResilient(chunk);
+
+          const batchUpdates = new Map<string, string>();
+          let chunkDone = 0;
+
+          for (const rep of chunk) {
+            const val = map.get(rep.id);
+            if (val === undefined) continue;
+            textCache.set(rep.original, val);
+            const group = uniqueGroups.get(rep.original) || [rep];
+            if (group.length > 1) reusedCount += group.length - 1;
+            for (const member of group) {
+              const len = encodeString(val, member.encoding, stripAccents).bytes.length;
+              if (keepOriginalIfOver && !strictLimit && len > member.byteLength) {
+                keptOriginalCount++;
+              } else {
+                batchUpdates.set(member.id, val);
+                latestMap.set(member.id, val);
+                if (len > member.byteLength) overflowCandidates.push(member);
+              }
+              chunkDone++;
+            }
+          }
+
+          if (batchUpdates.size > 0) {
+            setStrings((prev) =>
+              prev.map((s) => (batchUpdates.has(s.id) ? { ...s, translation: batchUpdates.get(s.id)! } : s))
+            );
+          }
+
+          completed += chunkDone;
+          setAutoProgress({
+            active: true,
+            phase: 'translating',
+            done: Math.min(completed + failedCount, targetList.length),
+            total: targetList.length,
+            shortenedFixed: 0,
+            stillOverflow: overflowCandidates.length,
+            startedAt,
+          });
+        } catch (err) {
+          firstError = err;
+          cancelAutoRef.current = true;
+          break;
+        }
+      }
+    };
+
+    try {
+      if (chunks.length > 0) {
+        const workerCount = Math.min(workers, chunks.length);
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      }
+
+      if (firstError) throw firstError;
 
       let fixedCount = 0;
       let remainingCount = overflowCandidates.length;
 
-      if (!cancelAutoRef.current && strictLimit && overflowCandidates.length > 0) {
+      const shouldAutoShortenAll = strictLimit && translateEngine !== 'google';
+      if (!cancelAutoRef.current && shouldAutoShortenAll && overflowCandidates.length > 0) {
+        const shortenStartedAt = Date.now();
         setAutoProgress({
           active: true,
           phase: 'shortening',
-          done: completed,
-          total: targetList.length,
+          done: 0,
+          total: overflowCandidates.length,
           shortenedFixed: 0,
           stillOverflow: overflowCandidates.length,
+          startedAt: shortenStartedAt,
         });
-        const res = await runShortenPass(overflowCandidates, latestMap);
+        const res = await runShortenPass(overflowCandidates, latestMap, (done, total, fixedSoFar) => {
+          setAutoProgress({
+            active: true,
+            phase: 'shortening',
+            done,
+            total,
+            shortenedFixed: fixedSoFar,
+            stillOverflow: Math.max(0, total - fixedSoFar),
+            startedAt: shortenStartedAt,
+          });
+        });
         fixedCount = res.fixed;
         remainingCount = res.remaining.length;
+        if (keepOriginalIfOver && res.remaining.length > 0) {
+          const revertIds = new Set(res.remaining.map((r) => r.id));
+          setStrings((prev) =>
+            prev.map((s) => (revertIds.has(s.id) ? { ...s, translation: '' } : s))
+          );
+          keptOriginalCount += res.remaining.length;
+          remainingCount = 0;
+        }
       }
 
+      const appliedCount = Math.max(0, completed - keptOriginalCount);
+      const dupNote = reusedCount > 0 ? ` (${reusedCount} repetidas instantâneas)` : '';
+      const keptNote =
+        keptOriginalCount > 0
+          ? ` · ${keptOriginalCount} mantidas no original (passaram do limite)`
+          : '';
+      const failNote =
+        failedCount > 0 ? ` · ${failedCount} falharam (clique em Traduzir tudo para tentar novamente)` : '';
       if (cancelAutoRef.current) {
-        setBannerNotice(`Tradução automática pausada (${completed} de ${targetList.length} concluídas).`);
+        setBannerNotice(`Tradução automática pausada (${appliedCount} de ${targetList.length} concluídas${dupNote}${keptNote}).`);
+      } else if (!strictLimit) {
+        setBannerNotice(
+          `Concluído: ${appliedCount} strings traduzidas${dupNote}${keptNote}${
+            remainingCount > 0
+              ? ` · ${remainingCount} passaram do limite (pronto para exportar inteiro ou usar "Corrigir limite")`
+              : keptOriginalCount === 0
+                ? ' · todas couberam no limite original!'
+                : ''
+          }${failNote}.`
+        );
       } else {
         setBannerNotice(
-          `Concluído: ${completed} strings traduzidas${
-            strictLimit
-              ? fixedCount > 0
-                ? ` · ${fixedCount} ajustadas para caber no limite`
-                : ' · todas verificadas no limite'
-              : ''
-          }${remainingCount > 0 ? ` · ${remainingCount} ainda passaram do limite` : ''}.`
+          `Concluído: ${appliedCount} strings traduzidas${dupNote}${
+            fixedCount > 0 ? ` · ${fixedCount} ajustadas para caber no limite` : ''
+          }${keptNote}${remainingCount > 0 ? ` · ${remainingCount} ainda passaram do limite` : ''}${failNote}.`
         );
       }
     } catch (err: unknown) {
@@ -666,9 +1384,10 @@ export default function App() {
           : 'Erro durante a tradução automática.'
       );
     } finally {
+      abortControllerRef.current = null;
       setAutoProgress(null);
     }
-  }, [strings, callTranslateApi, runShortenPass, strictLimit, stripAccents]);
+  }, [strings, memory, speedMode, callTranslateApi, runShortenPass, strictLimit, keepOriginalIfOver, stripAccents, translateEngine]);
 
   const handleShortenOverflowing = useCallback(async () => {
     const overItems = strings.filter((s) => {
@@ -677,7 +1396,10 @@ export default function App() {
     });
     if (overItems.length === 0) return;
 
+    const shortenStartedAt = Date.now();
     cancelAutoRef.current = false;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = new AbortController();
     setBannerError(null);
     setBannerNotice(null);
     setAutoProgress({
@@ -687,20 +1409,42 @@ export default function App() {
       total: overItems.length,
       shortenedFixed: 0,
       stillOverflow: overItems.length,
+      startedAt: shortenStartedAt,
     });
 
     try {
       const currentMap = new Map<string, string>();
       overItems.forEach((o) => currentMap.set(o.id, o.translation));
-      const { fixed, remaining } = await runShortenPass(overItems, currentMap);
-      setBannerNotice(
-        `${fixed} ${fixed === 1 ? 'frase ajustada' : 'frases ajustadas'} para caber no limite original${
-          remaining.length > 0 ? ` · ${remaining.length} ainda acima do limite` : ''
-        }.`
-      );
+      const { fixed, remaining } = await runShortenPass(overItems, currentMap, (done, total, fixedSoFar) => {
+        setAutoProgress({
+          active: true,
+          phase: 'shortening',
+          done,
+          total,
+          shortenedFixed: fixedSoFar,
+          stillOverflow: Math.max(0, total - fixedSoFar),
+          startedAt: shortenStartedAt,
+        });
+      });
+      if (cancelAutoRef.current) {
+        setBannerNotice(
+          `Correção de limite pausada (${fixed} ${fixed === 1 ? 'frase corrigida' : 'frases corrigidas'} antes de parar).`
+        );
+      } else {
+        setBannerNotice(
+          `${fixed} ${fixed === 1 ? 'frase corrigida' : 'frases corrigidas'} para caber no limite original${
+            remaining.length > 0 ? ` · ${remaining.length} ainda acima do limite` : ''
+          }.`
+        );
+      }
     } catch (err: unknown) {
-      setBannerError(err instanceof Error ? err.message : 'Erro ao encurtar traduções.');
+      if (cancelAutoRef.current || (err instanceof Error && err.name === 'AbortError')) {
+        setBannerNotice('Correção de limite pausada.');
+      } else {
+        setBannerError(err instanceof Error ? err.message : 'Erro ao corrigir o limite das traduções.');
+      }
     } finally {
+      abortControllerRef.current = null;
       setAutoProgress(null);
     }
   }, [strings, byteStatsById, runShortenPass]);
@@ -715,22 +1459,34 @@ export default function App() {
     if (!file) return;
     try {
       const content = await file.text();
+      if (file.name.toLowerCase().endsWith('.json')) {
+        try {
+          const maybePack = JSON.parse(content) as CommunityProjectPack;
+          if (maybePack?.kind === 'bintext-community-pack' && Array.isArray(maybePack.entries)) {
+            handleImportCommunityPack(maybePack);
+            return;
+          }
+        } catch {
+          // fall through to standard parser
+        }
+      }
+
       const map = parseImportedTranslations(content, file.name);
       if (map.size === 0) {
         setBannerError('Nenhuma tradução válida encontrada neste arquivo JSON/CSV.');
         return;
       }
+      // Compute updated list and count outside setStrings so React batching never reports 0
       let applied = 0;
-      setStrings((prev) =>
-        prev.map((s) => {
-          const found = map.get(s.id) ?? map.get(`orig:${s.original}`);
-          if (found !== undefined) {
-            applied++;
-            return { ...s, translation: found };
-          }
-          return s;
-        })
-      );
+      const updated = strings.map((s) => {
+        const found = map.get(s.id) ?? map.get(`orig:${s.original}`);
+        if (found !== undefined) {
+          applied++;
+          return { ...s, translation: found };
+        }
+        return s;
+      });
+      if (applied > 0) setStrings(updated);
       setBannerNotice(`${applied} traduções importadas de ${file.name}.`);
       setBannerError(null);
     } catch {
@@ -745,12 +1501,186 @@ export default function App() {
     setActiveTab('hex');
   };
 
+  const openClearModal = useCallback(() => {
+    setClearMemoryToo(false);
+    setClearCollabToo(false);
+    setShowClearModal(true);
+  }, []);
+
+  const handleClearAllTranslations = useCallback(() => {
+    if (!analysis) return;
+    cancelAutoRef.current = true;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setAutoProgress(null);
+
+    const clearedCount = summary.translated;
+    setStrings((prev) => prev.map((s) => (s.translation ? { ...s, translation: '' } : s)));
+    byteStatsCacheRef.current.clear();
+    try {
+      localStorage.removeItem(analysis.fingerprint);
+    } catch {
+      // ignore
+    }
+
+    let nextCollab: Record<string, LineCollabMeta> = {};
+    if (!clearCollabToo) {
+      for (const [id, meta] of Object.entries(collabMap)) {
+        if ((meta.comments && meta.comments.length > 0) || (meta.suggestions && meta.suggestions.length > 0)) {
+          nextCollab[id] = {
+            ...meta,
+            status: 'pending',
+            author: undefined,
+            updatedAt: Date.now(),
+          };
+        }
+      }
+    }
+    setCollabMap(nextCollab);
+    saveCollabMap(analysis.fingerprint, nextCollab);
+
+    if (clearMemoryToo) {
+      setMemory({});
+      saveTranslationMemory({});
+    }
+
+    setStatusFilter('all');
+    setPage(0);
+    setShowClearModal(false);
+    setBannerError(null);
+    const extras: string[] = [];
+    if (clearMemoryToo) extras.push('memória de tradução limpa');
+    if (clearCollabToo) extras.push('notas e sugestões limpas');
+    setBannerNotice(
+      `Traduções limpas (${clearedCount.toLocaleString('pt-BR')} ${
+        clearedCount === 1 ? 'frase' : 'frases'
+      }${extras.length > 0 ? ` · ${extras.join(' · ')}` : ''}). Pronto para começar do zero.`
+    );
+  }, [analysis, clearCollabToo, clearMemoryToo, collabMap, summary.translated]);
+
+  const handleApplyGoogleWebBatch = useCallback(
+    (updates: Map<string, string>) => {
+      if (updates.size === 0) return;
+      setStrings((prev) =>
+        prev.map((s) => (updates.has(s.id) ? { ...s, translation: updates.get(s.id)! } : s))
+      );
+      const author = translatorName.trim() || 'Google Web';
+      setCollabMap((prev) => {
+        const next = { ...prev };
+        updates.forEach((_, id) => {
+          const cur = ensureCollabMeta(next[id], true);
+          next[id] = {
+            ...cur,
+            status: cur.status === 'pending' ? 'translated' : cur.status,
+            author: cur.author || author,
+            updatedAt: Date.now(),
+          };
+        });
+        return next;
+      });
+      setBannerError(null);
+      setBannerNotice(
+        `${updates.size.toLocaleString('pt-BR')} traduções aplicadas pelo Google Tradutor Web.`
+      );
+    },
+    [translatorName]
+  );
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
     handleFilePicked(file);
   };
+
+  const handleSelectWorkspaceMode = useCallback((mode: WorkspaceMode) => {
+    setWorkspaceMode(mode);
+    try {
+      localStorage.setItem('bintext:mode', mode);
+    } catch {
+      // ignore
+    }
+    if (mode === 'ai') {
+      setTranslateEngine('gemini');
+      try {
+        localStorage.setItem('bintext:engine', 'gemini');
+      } catch {
+        // ignore
+      }
+    } else if (mode === 'google') {
+      setTranslateEngine((prev) => {
+        const next = prev === 'google-hybrid' ? 'google-hybrid' : 'google';
+        try {
+          localStorage.setItem('bintext:engine', next);
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    }
+  }, []);
+
+  const handleCopyOriginal = useCallback(async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedRowId(id);
+      setTimeout(() => {
+        setCopiedRowId((cur) => (cur === id ? null : cur));
+      }, 1400);
+    } catch {
+      setBannerError('Não foi possível copiar automaticamente. Selecione o texto original e use Ctrl+C.');
+    }
+  }, []);
+
+  const handleJumpNextPending = useCallback(
+    (afterId?: string) => {
+      if (filteredStrings.length === 0) return;
+      const startIdx = afterId
+        ? Math.max(0, filteredStrings.findIndex((s) => s.id === afterId) + 1)
+        : 0;
+
+      let targetIdx = -1;
+      for (let i = startIdx; i < filteredStrings.length; i++) {
+        if (!filteredStrings[i].translation.trim()) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx === -1) {
+        for (let i = 0; i < startIdx; i++) {
+          if (!filteredStrings[i].translation.trim()) {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+      if (targetIdx === -1) {
+        setBannerNotice('Todas as frases visíveis já estão preenchidas!');
+        return;
+      }
+
+      const targetPage = Math.floor(targetIdx / PAGE_SIZE);
+      const targetId = filteredStrings[targetIdx].id;
+      if (targetPage !== safePage) {
+        setPage(targetPage);
+      }
+      setPendingFocusId(targetId);
+    },
+    [filteredStrings, safePage]
+  );
+
+  useEffect(() => {
+    if (!pendingFocusId) return;
+    const raf = requestAnimationFrame(() => {
+      const el = rowTextareaRefs.current.get(pendingFocusId);
+      if (el) {
+        el.focus();
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        setPendingFocusId(null);
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [pendingFocusId, safePage]);
 
   const hasFile = Boolean(rawData && analysis);
   const autoBusy = Boolean(autoProgress?.active);
@@ -847,11 +1777,43 @@ export default function App() {
               >
                 Diagnóstico
               </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('community')}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'community'
+                    ? 'border-[#3B82F6] text-[#F8FAFC] font-medium'
+                    : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
+                }`}
+              >
+                Comunidade
+              </button>
             </>
           ) : (
-            <span className="hidden sm:inline text-xs text-[#6B768A] whitespace-nowrap">
-              Tradutor universal de arquivos de jogos de PC
-            </span>
+            <div className="flex items-center gap-6">
+              <button
+                type="button"
+                onClick={() => setActiveTab('strings')}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab !== 'community'
+                    ? 'border-[#3B82F6] text-[#F8FAFC] font-medium'
+                    : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
+                }`}
+              >
+                Início
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('community')}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'community'
+                    ? 'border-[#3B82F6] text-[#F8FAFC] font-medium'
+                    : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
+                }`}
+              >
+                Comunidade
+              </button>
+            </div>
           )}
         </nav>
 
@@ -892,7 +1854,66 @@ export default function App() {
       )}
 
       {/* Main Content */}
-      {!hasFile ? (
+      {activeTab === 'community' && !hasFile ? (
+        <main className="flex-1 flex flex-col min-h-0">
+          {(bannerError || bannerNotice) && (
+            <div className="px-6 pt-3 space-y-2">
+              {bannerError && (
+                <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-md bg-[#DC2626]/10 border border-[#DC2626]/30 text-xs text-[#FCA5A5]">
+                  <span>{bannerError}</span>
+                  <button type="button" onClick={() => setBannerError(null)} className="hover:text-white cursor-pointer" aria-label="Fechar erro">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+              {bannerNotice && (
+                <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-md bg-[#16A34A]/10 border border-[#16A34A]/30 text-xs text-[#86EFAC]">
+                  <span>{bannerNotice}</span>
+                  <button type="button" onClick={() => setBannerNotice(null)} className="hover:text-white cursor-pointer" aria-label="Fechar aviso">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          <CommunityHub
+            hasFile={false}
+            fileName=""
+            fileFormat={fileFormat}
+            encodingMode={encodingMode}
+            minLength={minLength}
+            filterNoise={filterNoise}
+            onlyNullTerminated={onlyNullTerminated}
+            stripAccents={stripAccents}
+            strictLimit={strictLimit}
+            keepOriginalIfOver={keepOriginalIfOver}
+            gameContext={gameContext}
+            strings={[]}
+            collabMap={{}}
+            translatorName={translatorName}
+            onChangeTranslatorName={handleChangeTranslatorName}
+            profiles={profiles}
+            onSaveProfiles={handleUpdateProfiles}
+            onApplyProfile={handleApplyProfile}
+            glossary={glossary}
+            onSaveGlossary={handleUpdateGlossary}
+            memory={memory}
+            onSaveMemory={handleUpdateMemory}
+            onApplyMemoryToFile={handleApplyMemoryToFile}
+            onSaveCurrentToMemory={handleSaveCurrentToMemory}
+            onExportPack={handleExportCommunityPack}
+            onImportPack={handleImportCommunityPack}
+            onNotify={(msg) => {
+              setBannerError(null);
+              setBannerNotice(msg);
+            }}
+            onError={(msg) => {
+              setBannerNotice(null);
+              setBannerError(msg);
+            }}
+          />
+        </main>
+      ) : !hasFile ? (
         <main className="flex-1 flex flex-col justify-center px-6 py-12 md:py-16">
           <div className="w-full max-w-3xl mx-auto">
             <div className="text-center mb-10">
@@ -1029,13 +2050,31 @@ export default function App() {
                   <span className="text-[#DBEAFE] font-medium inline-flex items-center gap-2">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[#60A5FA]" />
                     {autoProgress.phase === 'translating'
-                      ? `Traduzindo tudo respeitando limite... (${autoProgress.done} / ${autoProgress.total})`
-                      : `Encurtando frases que passaram do limite...`}
+                      ? `Traduzindo arquivo... (${autoProgress.done} / ${autoProgress.total})`
+                      : `Corrigindo limite... (${autoProgress.done} / ${autoProgress.total}${
+                          autoProgress.shortenedFixed > 0 ? ` · ${autoProgress.shortenedFixed} já couberam` : ''
+                        })`}
                   </span>
                   <span className="font-mono tabular-nums text-[#94A0B2]">
-                    {autoProgress.total > 0
-                      ? `${Math.round((autoProgress.done / autoProgress.total) * 100)}%`
-                      : '0%'}
+                    {(() => {
+                      const pct =
+                        autoProgress.total > 0
+                          ? Math.round((autoProgress.done / autoProgress.total) * 100)
+                          : 0;
+                      const elapsedSec = Math.max(1, (Date.now() - autoProgress.startedAt) / 1000);
+                      if (autoProgress.done < 10 || elapsedSec < 2) return `${pct}%`;
+                      const ratePerSec = autoProgress.done / elapsedSec;
+                      const ratePerMin = Math.round(ratePerSec * 60);
+                      const remainingSec = Math.max(
+                        0,
+                        Math.round((autoProgress.total - autoProgress.done) / ratePerSec)
+                      );
+                      const eta =
+                        remainingSec >= 60
+                          ? `${Math.floor(remainingSec / 60)}m${String(remainingSec % 60).padStart(2, '0')}s`
+                          : `${remainingSec}s`;
+                      return `${ratePerMin}/min · falta ~${eta} · ${pct}%`;
+                    })()}
                   </span>
                 </div>
                 <div className="h-1.5 w-full bg-[#0F1115] rounded-full overflow-hidden">
@@ -1054,13 +2093,12 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => {
-                  cancelAutoRef.current = true;
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#2A303D] hover:bg-[#373F50] text-[#F8FAFC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={Boolean(autoProgress.stopping)}
+                onClick={stopAutoProcess}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#2A303D] hover:bg-[#373F50] disabled:opacity-60 text-[#F8FAFC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Square className="w-3 h-3 fill-current" />
-                Parar
+                {autoProgress.stopping ? 'Parando...' : 'Parar'}
               </button>
             </div>
           )}
@@ -1153,6 +2191,43 @@ export default function App() {
                   setActiveTab('strings');
                 }}
               />
+            ) : activeTab === 'community' ? (
+              <CommunityHub
+                hasFile={true}
+                fileName={analysis!.fileName}
+                fileFormat={fileFormat}
+                encodingMode={encodingMode}
+                minLength={minLength}
+                filterNoise={filterNoise}
+                onlyNullTerminated={onlyNullTerminated}
+                stripAccents={stripAccents}
+                strictLimit={strictLimit}
+                keepOriginalIfOver={keepOriginalIfOver}
+                gameContext={gameContext}
+                strings={strings}
+                collabMap={collabMap}
+                translatorName={translatorName}
+                onChangeTranslatorName={handleChangeTranslatorName}
+                profiles={profiles}
+                onSaveProfiles={handleUpdateProfiles}
+                onApplyProfile={handleApplyProfile}
+                glossary={glossary}
+                onSaveGlossary={handleUpdateGlossary}
+                memory={memory}
+                onSaveMemory={handleUpdateMemory}
+                onApplyMemoryToFile={handleApplyMemoryToFile}
+                onSaveCurrentToMemory={handleSaveCurrentToMemory}
+                onExportPack={handleExportCommunityPack}
+                onImportPack={handleImportCommunityPack}
+                onNotify={(msg) => {
+                  setBannerError(null);
+                  setBannerNotice(msg);
+                }}
+                onError={(msg) => {
+                  setBannerNotice(null);
+                  setBannerError(msg);
+                }}
+              />
             ) : (
               <div className="flex-1 flex flex-col min-h-0">
                 {/* Toolbar */}
@@ -1178,6 +2253,8 @@ export default function App() {
                           { id: 'all', label: 'Todas' },
                           { id: 'pending', label: 'Pendentes' },
                           { id: 'translated', label: 'Traduzidas' },
+                          { id: 'reviewed', label: `Revisadas (${summary.reviewed})` },
+                          { id: 'approved', label: `Aprovadas (${summary.approved})` },
                           { id: 'overflow', label: `Excedeu (${summary.overflow})` },
                         ] as { id: StatusFilter; label: string }[]
                       ).map((tab) => (
@@ -1251,6 +2328,90 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <div
+                      role="group"
+                      aria-label="Modo de tradução"
+                      className="flex items-center p-0.5 bg-[#151820] border border-[#2A303D] rounded-md"
+                    >
+                      {(
+                        [
+                          { id: 'ai', label: 'Com IA' },
+                          { id: 'google', label: 'Com Google' },
+                          { id: 'manual', label: 'Manual' },
+                        ] as { id: WorkspaceMode; label: string }[]
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => handleSelectWorkspaceMode(m.id)}
+                          className={`px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            workspaceMode === m.id
+                              ? 'bg-[#2563EB] text-white font-medium'
+                              : 'text-[#94A0B2] hover:text-[#E8ECF1]'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {workspaceMode === 'ai' && (
+                      <select
+                        aria-label="Velocidade da tradução"
+                        value={speedMode}
+                        onChange={(e) => {
+                          const mode = e.target.value as SpeedMode;
+                          setSpeedMode(mode);
+                          try {
+                            localStorage.setItem('bintext:speed', mode);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className="px-2.5 py-1.5 text-xs bg-[#151820] border border-[#2A303D] rounded-md text-[#E8ECF1] focus:border-[#3B82F6] outline-none cursor-pointer"
+                      >
+                        {(Object.keys(SPEED_CONFIGS) as SpeedMode[]).map((mode) => (
+                          <option key={mode} value={mode}>
+                            {SPEED_CONFIGS[mode].label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {workspaceMode === 'google' && (
+                      <label
+                        title="O Google traduz tudo e a IA só entra para encurtar frases que passarem do limite de bytes"
+                        className="flex items-center gap-1.5 text-xs text-[#CBD5E1] cursor-pointer whitespace-nowrap px-1"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={translateEngine === 'google-hybrid'}
+                          onChange={(e) => {
+                            const next: TranslateEngine = e.target.checked ? 'google-hybrid' : 'google';
+                            setTranslateEngine(next);
+                            try {
+                              localStorage.setItem('bintext:engine', next);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          className="accent-[#2563EB] cursor-pointer"
+                        />
+                        + IA no limite
+                      </label>
+                    )}
+
+                    {(workspaceMode === 'google' || workspaceMode === 'manual') && (
+                      <button
+                        type="button"
+                        onClick={() => setShowGoogleModal(true)}
+                        title="Traduzir usando o site oficial do Google Tradutor (sem cota de API)"
+                        className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#1E232E] border border-[#2A303D] text-[#CBD5E1] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Google Web
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => setShowContextRow((v) => !v)}
@@ -1267,47 +2428,94 @@ export default function App() {
                       Importar
                     </button>
 
-                    {summary.overflow > 0 && (
+                    {(summary.translated > 0 || Object.keys(collabMap).length > 0) && (
+                      <button
+                        type="button"
+                        disabled={autoBusy || isTranslatingBatch}
+                        onClick={openClearModal}
+                        title="Limpar traduções deste arquivo para começar do zero"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#DC2626]/15 border border-[#2A303D] hover:border-[#DC2626]/45 text-[#CBD5E1] hover:text-[#FCA5A5] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Limpar
+                      </button>
+                    )}
+
+                    {summary.overflow > 0 && workspaceMode !== 'manual' && (
                       <button
                         type="button"
                         disabled={autoBusy || isTranslatingBatch}
                         onClick={handleShortenOverflowing}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#D97706]/15 hover:bg-[#D97706]/25 border border-[#D97706]/40 text-[#FDE68A] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#D97706]/20 hover:bg-[#D97706]/30 border border-[#D97706]/45 text-[#FEF3C7] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <Minimize2 className="w-3.5 h-3.5" />
-                        Encurtar excedidas
+                        Corrigir limite ({summary.overflow})
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={handleTranslatePage}
-                      disabled={autoBusy || isTranslatingBatch || pageItems.length === 0}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#1E232E] hover:bg-[#272D3B] border border-[#2A303D] text-[#E8ECF1] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {isTranslatingBatch ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Languages className="w-3.5 h-3.5" />
-                      )}
-                      Traduzir página
-                    </button>
+                    {workspaceMode === 'manual' ? (
+                      <button
+                        type="button"
+                        onClick={() => handleJumpNextPending()}
+                        disabled={summary.pending === 0}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                        Próxima pendente ({summary.pending})
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleTranslatePage}
+                          disabled={autoBusy || isTranslatingBatch || pageItems.length === 0}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#1E232E] hover:bg-[#272D3B] border border-[#2A303D] text-[#E8ECF1] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {isTranslatingBatch ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Languages className="w-3.5 h-3.5" />
+                          )}
+                          Traduzir página
+                        </button>
 
-                    <button
-                      type="button"
-                      onClick={handleTranslateAll}
-                      disabled={autoBusy || isTranslatingBatch || summary.pending === 0}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {autoBusy ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Languages className="w-3.5 h-3.5" />
-                      )}
-                      Traduzir tudo ({summary.pending})
-                    </button>
+                        <button
+                          type="button"
+                          onClick={handleTranslateAll}
+                          disabled={autoBusy || isTranslatingBatch || summary.pending === 0}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {autoBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Languages className="w-3.5 h-3.5" />
+                          )}
+                          Traduzir tudo ({summary.pending})
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
+
+                {workspaceMode === 'manual' && (
+                  <div className="px-6 py-2 border-b border-[#242934] bg-[#13161D] flex flex-wrap items-center justify-between gap-2 text-xs text-[#94A0B2]">
+                    <span>
+                      Modo manual ativo — digite cada tradução na tabela e pressione{' '}
+                      <kbd className="px-1.5 py-0.5 rounded bg-[#1E232E] border border-[#2A303D] text-[#E2E8F0] font-mono text-[11px]">
+                        Ctrl+Enter
+                      </kbd>{' '}
+                      para pular para a próxima frase pendente.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleJumpNextPending()}
+                      disabled={summary.pending === 0}
+                      className="text-[#60A5FA] hover:text-[#93C5FD] underline underline-offset-2 disabled:opacity-40 cursor-pointer"
+                    >
+                      Ir para pendente
+                    </button>
+                  </div>
+                )}
 
                 {showContextRow && (
                   <div className="px-6 py-2.5 border-b border-[#242934] bg-[#13161D] flex flex-wrap items-center gap-x-5 gap-y-2">
@@ -1335,7 +2543,17 @@ export default function App() {
                         onChange={(e) => setStrictLimit(e.target.checked)}
                         className="accent-[#2563EB] cursor-pointer"
                       />
-                      Respeitar limite original (auto-encurtar)
+                      Já tentar caber no limite durante a tradução
+                    </label>
+
+                    <label className="flex items-center gap-1.5 text-xs text-[#E2E8F0] cursor-pointer whitespace-nowrap">
+                      <input
+                        type="checkbox"
+                        checked={keepOriginalIfOver}
+                        onChange={(e) => setKeepOriginalIfOver(e.target.checked)}
+                        className="accent-[#2563EB] cursor-pointer"
+                      />
+                      Se passar do limite, manter o original
                     </label>
 
                     <label className="flex items-center gap-1.5 text-xs text-[#94A0B2] cursor-pointer whitespace-nowrap">
@@ -1411,6 +2629,9 @@ export default function App() {
                           const hasTrans = item.translation.trim().length > 0;
                           const isOver = stat ? stat.diff > 0 : false;
                           const isExact = stat ? stat.diff === 0 : false;
+                          const meta = collabMap[item.id];
+                          const reviewStatus = meta?.status ?? (hasTrans ? 'translated' : 'pending');
+                          const collabCount = (meta?.comments?.length ?? 0) + (meta?.suggestions?.length ?? 0);
 
                           return (
                             <tr
@@ -1441,6 +2662,22 @@ export default function App() {
                                     {item.keyLabel}
                                   </span>
                                 )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleCycleStatus(item)}
+                                  title="Clique para avançar o status de revisão"
+                                  className={`mt-1.5 text-[11px] underline-offset-2 hover:underline cursor-pointer ${
+                                    reviewStatus === 'approved'
+                                      ? 'text-[#4ADE80]'
+                                      : reviewStatus === 'reviewed'
+                                        ? 'text-[#FBBF24]'
+                                        : reviewStatus === 'translated'
+                                          ? 'text-[#60A5FA]'
+                                          : 'text-[#6B768A]'
+                                  }`}
+                                >
+                                  {REVIEW_STATUS_LABELS[reviewStatus]}
+                                </button>
                               </td>
 
                               <td className="py-3 px-3">
@@ -1456,12 +2693,22 @@ export default function App() {
 
                               <td className="py-2.5 px-3">
                                 <textarea
+                                  ref={(el) => {
+                                    if (el) rowTextareaRefs.current.set(item.id, el);
+                                    else rowTextareaRefs.current.delete(item.id);
+                                  }}
                                   rows={Math.max(
                                     1,
                                     Math.min(5, Math.ceil((item.translation || item.original).length / 52))
                                   )}
                                   value={item.translation}
                                   onChange={(e) => updateTranslation(item.id, e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleJumpNextPending(item.id);
+                                    }
+                                  }}
                                   placeholder="Digite a tradução..."
                                   className={`w-full px-2.5 py-1.5 text-[13px] leading-relaxed rounded-md bg-[#0F1115] border transition-colors resize-y outline-none text-[#F1F5F9] placeholder:text-[#4F5869] ${
                                     isOver
@@ -1508,18 +2755,60 @@ export default function App() {
                                 <div className="inline-flex items-center justify-end gap-1">
                                   <button
                                     type="button"
-                                    disabled={isBusy || autoBusy}
-                                    onClick={() => translateBatch([item])}
-                                    title="Traduzir esta linha"
-                                    className="p-1.5 rounded-md text-[#94A0B2] hover:text-[#60A5FA] hover:bg-[#1E232E] disabled:opacity-40 transition-colors cursor-pointer"
-                                    aria-label="Traduzir linha"
+                                    onClick={() => setCollabModalEntry(item)}
+                                    title="Revisão, sugestões, votos e notas"
+                                    className={`inline-flex items-center gap-0.5 p-1.5 rounded-md hover:bg-[#1E232E] transition-colors cursor-pointer ${
+                                      collabCount > 0
+                                        ? 'text-[#60A5FA]'
+                                        : 'text-[#94A0B2] hover:text-[#E8ECF1]'
+                                    }`}
+                                    aria-label="Notas e sugestões"
                                   >
-                                    {isBusy ? (
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                    ) : (
-                                      <Languages className="w-3.5 h-3.5" />
+                                    <MessageSquare className="w-3.5 h-3.5" />
+                                    {collabCount > 0 && (
+                                      <span className="text-[10px] font-mono tabular-nums">
+                                        {collabCount}
+                                      </span>
                                     )}
                                   </button>
+                                  {workspaceMode === 'manual' ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyOriginal(item.id, item.original)}
+                                      title="Copiar texto original"
+                                      className={`p-1.5 rounded-md hover:bg-[#1E232E] transition-colors cursor-pointer ${
+                                        copiedRowId === item.id
+                                          ? 'text-[#4ADE80]'
+                                          : 'text-[#94A0B2] hover:text-[#60A5FA]'
+                                      }`}
+                                      aria-label="Copiar texto original"
+                                    >
+                                      {copiedRowId === item.id ? (
+                                        <Check className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <Copy className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy || autoBusy}
+                                      onClick={() => translateBatch([item])}
+                                      title={
+                                        workspaceMode === 'google'
+                                          ? 'Traduzir esta linha com Google'
+                                          : 'Traduzir esta linha com IA'
+                                      }
+                                      className="p-1.5 rounded-md text-[#94A0B2] hover:text-[#60A5FA] hover:bg-[#1E232E] disabled:opacity-40 transition-colors cursor-pointer"
+                                      aria-label="Traduzir linha"
+                                    >
+                                      {isBusy ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Languages className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     disabled={!hasTrans || autoBusy}
@@ -1593,6 +2882,117 @@ export default function App() {
           originalCompressionMode={originalCompressionMode}
           onToggleStripAccents={setStripAccents}
           onClose={() => setShowExportModal(false)}
+        />
+      )}
+
+      {collabModalEntry && (
+        <LineCollabModal
+          entry={collabModalEntry}
+          meta={collabMap[collabModalEntry.id]}
+          authorName={translatorName}
+          stripAccents={stripAccents}
+          glossary={glossary}
+          memoryEntry={memory[collabModalEntry.original.trim()]}
+          onUpdateMeta={handleUpdateCollabMeta}
+          onApplyTranslation={updateTranslation}
+          onClose={() => setCollabModalEntry(null)}
+        />
+      )}
+
+      {showClearModal && hasFile && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs"
+          onClick={() => setShowClearModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-lg border border-[#2A303D] bg-[#151820] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-[#242934]">
+              <h2 className="text-sm font-semibold text-[#F8FAFC]">
+                Limpar traduções deste arquivo?
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowClearModal(false)}
+                className="text-[#94A0B2] hover:text-white cursor-pointer"
+                aria-label="Fechar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-4 space-y-4">
+              <p className="text-xs leading-relaxed text-[#CBD5E1]">
+                Isso vai apagar{' '}
+                <strong className="text-[#F8FAFC]">
+                  {summary.translated.toLocaleString('pt-BR')}{' '}
+                  {summary.translated === 1 ? 'tradução feita' : 'traduções feitas'}
+                </strong>{' '}
+                em <span className="font-mono text-[#E8ECF1]">{analysis!.fileName}</span> para você
+                começar do zero. O arquivo original não será alterado.
+              </p>
+
+              <div className="space-y-2.5 pt-1">
+                {Object.keys(memory).length > 0 && (
+                  <label className="flex items-start gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearMemoryToo}
+                      onChange={(e) => setClearMemoryToo(e.target.checked)}
+                      className="mt-0.5 accent-[#DC2626] cursor-pointer"
+                    />
+                    <span>
+                      Limpar também a Memória de Tradução ({Object.keys(memory).length.toLocaleString('pt-BR')}{' '}
+                      salvas) para não reaproveitar frases antigas ao traduzir tudo
+                    </span>
+                  </label>
+                )}
+
+                {Object.keys(collabMap).length > 0 && (
+                  <label className="flex items-start gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearCollabToo}
+                      onChange={(e) => setClearCollabToo(e.target.checked)}
+                      className="mt-0.5 accent-[#DC2626] cursor-pointer"
+                    />
+                    <span>
+                      Limpar também notas, sugestões e votos deste arquivo (se desmarcado, apenas o
+                      status volta para Pendente)
+                    </span>
+                  </label>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t border-[#242934] bg-[#13161D]">
+              <button
+                type="button"
+                onClick={() => setShowClearModal(false)}
+                className="px-3.5 py-1.5 text-xs font-medium rounded-md border border-[#2A303D] bg-[#1A1E27] hover:bg-[#232936] text-[#CBD5E1] transition-colors cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleClearAllTranslations}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-white transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Limpar tudo
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showGoogleModal && hasFile && (
+        <GoogleBatchModal
+          fileName={analysis!.fileName}
+          strings={strings}
+          glossary={glossary}
+          onApplyBatch={handleApplyGoogleWebBatch}
+          onClose={() => setShowGoogleModal(false)}
         />
       )}
     </div>

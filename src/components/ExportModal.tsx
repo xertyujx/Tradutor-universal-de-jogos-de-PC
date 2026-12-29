@@ -63,7 +63,9 @@ export function ExportModal({
   onToggleStripAccents,
   onClose,
 }: ExportModalProps) {
-  const [truncateOverflow, setTruncateOverflow] = useState(true);
+  const [patchMode, setPatchMode] = useState<'expand' | 'fixed-truncate' | 'fixed-skip'>('expand');
+  const [skipOverflowText, setSkipOverflowText] = useState(false);
+  const [keepOriginalName, setKeepOriginalName] = useState(false);
   const [recompressOutput, setRecompressOutput] = useState(Boolean(originalCompressionMode));
   const [showPreview, setShowPreview] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -84,19 +86,27 @@ export function ExportModal({
         if (used <= s.byteLength) withinLimit++;
         else overflow++;
       }
-      const rebuiltText = rebuildStructuredFile(structuredResult, strings, stripAccents);
+      const effectiveStrings = skipOverflowText
+        ? strings.map((s) => {
+            if (!s.translation || s.translation === s.original) return s;
+            const used = encodeString(s.translation, s.encoding, stripAccents).bytes.length;
+            return used > s.byteLength ? { ...s, translation: '' } : s;
+          })
+        : strings;
+      const rebuiltText = rebuildStructuredFile(structuredResult, effectiveStrings, stripAccents);
       return {
         isBinary: false as const,
         rebuiltText,
         totalTranslated,
         withinLimit,
         overflow,
-        appliedCount: totalTranslated,
+        appliedCount: skipOverflowText ? withinLimit : totalTranslated,
       };
     }
 
     const patched = buildPatchedBinary(originalData, strings, {
-      truncateOverflow,
+      truncateOverflow: patchMode === 'fixed-truncate',
+      expandOverflow: patchMode === 'expand',
       stripAccents,
     });
     const { stats } = patched;
@@ -105,11 +115,16 @@ export function ExportModal({
       data: patched.data,
       totalTranslated: stats.totalTranslated,
       withinLimit: stats.appliedExact + stats.appliedPadded,
-      overflow: truncateOverflow ? stats.truncatedCount : stats.skippedOverflowCount,
-      appliedCount: stats.appliedExact + stats.appliedPadded + stats.truncatedCount,
+      overflow:
+        patchMode === 'fixed-skip' ? stats.skippedOverflowCount : stats.truncatedCount,
+      appliedCount:
+        patchMode === 'fixed-skip'
+          ? stats.appliedExact + stats.appliedPadded
+          : stats.appliedExact + stats.appliedPadded + stats.truncatedCount,
       totalBytesChanged: stats.totalBytesChanged,
+      sizeDelta: patched.data.length - originalData.length,
     };
-  }, [isBinary, structuredResult, originalData, strings, truncateOverflow, stripAccents]);
+  }, [isBinary, structuredResult, originalData, strings, patchMode, skipOverflowText, stripAccents]);
 
   const baseName = fileName.replace(/\.[^.]+$/, '');
   const extMatch = fileName.match(/\.[^.]+$/);
@@ -171,26 +186,36 @@ export function ExportModal({
         onlyNullTerminated: false,
         maxResults: 12000,
       });
-      if (!sameSize || !headerIntact) {
+      if (!headerIntact) {
         setVerifyReport({
           ok: false,
-          message: !sameSize
-            ? 'Aviso: o tamanho do arquivo mudou.'
-            : 'Aviso: os primeiros 8 bytes do cabeçalho foram alterados.',
+          message: 'Aviso: os primeiros 8 bytes do cabeçalho foram alterados.',
         });
         return;
       }
+      if (patchMode !== 'expand' && !sameSize) {
+        setVerifyReport({
+          ok: false,
+          message: 'Aviso: o tamanho do arquivo mudou no modo tamanho fixo.',
+        });
+        return;
+      }
+      const delta = preview.data.length - originalData.length;
       setVerifyReport({
         ok: true,
-        message: `Integridade OK: tamanho exato mantido (${formatBytes(preview.data.length)}), cabeçalho intacto e ${reextracted.strings.length.toLocaleString('pt-BR')} strings legíveis confirmadas no binário final.`,
+        message: `Integridade OK: cabeçalho intacto, ${formatBytes(preview.data.length)} (${
+          delta === 0 ? 'tamanho exato mantido' : `${delta > 0 ? '+' : ''}${delta} B`
+        }) e ${reextracted.strings.length.toLocaleString('pt-BR')} strings legíveis confirmadas no binário final.`,
       });
     }
   };
 
+  const targetFileName = keepOriginalName ? fileName : `${baseName}_ptbr${ext}`;
+
   const handleDownloadPrimary = async () => {
     setIsExporting(true);
     setLastFeedback(null);
-    const outName = `${baseName}_ptbr${ext}`;
+    const outName = targetFileName;
     try {
       let bytesToSave: Uint8Array;
       let mime = 'application/octet-stream';
@@ -304,22 +329,93 @@ export function ExportModal({
 
           <div className="space-y-3 text-sm">
             {isBinary && (
-              <label className="flex items-start gap-3 cursor-pointer">
+              <div className="space-y-2 pb-2 border-b border-[#242934]">
+                <p className="text-xs font-medium text-[#94A0B2]">
+                  Como aplicar traduções maiores que o limite original
+                </p>
+
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bin-patch-mode"
+                    checked={patchMode === 'expand'}
+                    onChange={() => {
+                      setPatchMode('expand');
+                      setVerifyReport(null);
+                    }}
+                    className="mt-0.5 accent-[#2563EB] cursor-pointer"
+                  />
+                  <div>
+                    <p className="text-xs text-[#F1F5F9] font-medium">
+                      Gravar tudo completo (sem cortar — pode mudar o tamanho)
+                    </p>
+                    <p className="text-[11px] text-[#94A0B2] mt-0.5">
+                      Injeta 100% do texto traduzido para você testar direto no jogo. Se o jogo não abrir por ponteiros fixos, teste um dos modos abaixo ou use Corrigir limite.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bin-patch-mode"
+                    checked={patchMode === 'fixed-truncate'}
+                    onChange={() => {
+                      setPatchMode('fixed-truncate');
+                      setVerifyReport(null);
+                    }}
+                    className="mt-0.5 accent-[#2563EB] cursor-pointer"
+                  />
+                  <div>
+                    <p className="text-xs text-[#E8ECF1] font-medium">
+                      Tamanho fixo — cortar excesso (seguro p/ ponteiros)
+                    </p>
+                    <p className="text-[11px] text-[#94A0B2] mt-0.5">
+                      Mantém o tamanho exato do arquivo sem quebrar letras em UTF-8/UTF-16.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bin-patch-mode"
+                    checked={patchMode === 'fixed-skip'}
+                    onChange={() => {
+                      setPatchMode('fixed-skip');
+                      setVerifyReport(null);
+                    }}
+                    className="mt-0.5 accent-[#2563EB] cursor-pointer"
+                  />
+                  <div>
+                    <p className="text-xs text-[#E8ECF1] font-medium">
+                      Tamanho fixo — manter original nas maiores (seguro p/ ponteiros)
+                    </p>
+                    <p className="text-[11px] text-[#94A0B2] mt-0.5">
+                      Aplica só as que cabem e deixa o resto intacto no idioma original.
+                    </p>
+                  </div>
+                </label>
+              </div>
+            )}
+
+            {!isBinary && (
+              <label className="flex items-start gap-3 cursor-pointer pb-2 border-b border-[#242934]">
                 <input
                   type="checkbox"
-                  checked={truncateOverflow}
+                  checked={skipOverflowText}
                   onChange={(e) => {
-                    setTruncateOverflow(e.target.checked);
+                    setSkipOverflowText(e.target.checked);
                     setVerifyReport(null);
                   }}
                   className="mt-1 accent-[#2563EB] w-4 h-4 cursor-pointer"
                 />
                 <div>
                   <p className="text-[#E8ECF1] font-medium">
-                    Cortar excesso sem quebrar caracteres UTF-8/UTF-16
+                    Se passar do limite, manter o texto original
                   </p>
                   <p className="text-xs text-[#94A0B2] mt-0.5">
-                    Mantém o tamanho exato do arquivo original para não corromper ponteiros. Se desmarcar, frases maiores ficam no idioma original.
+                    Opcional: aplica só as traduções que cabem no tamanho original em bytes e deixa as maiores no idioma original.
                   </p>
                 </div>
               </label>
@@ -341,6 +437,23 @@ export function ExportModal({
                 </p>
                 <p className="text-xs text-[#94A0B2] mt-0.5">
                   Útil em jogos antigos cuja fonte não desenha ã, ç, é — e economiza bytes em UTF-8.
+                </p>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={keepOriginalName}
+                onChange={(e) => setKeepOriginalName(e.target.checked)}
+                className="mt-1 accent-[#2563EB] w-4 h-4 cursor-pointer"
+              />
+              <div>
+                <p className="text-[#E8ECF1] font-medium">
+                  Salvar com o mesmo nome original ({fileName})
+                </p>
+                <p className="text-xs text-[#94A0B2] mt-0.5">
+                  Deixa o arquivo já pronto para substituir direto na pasta do jogo (lembre de guardar seu backup original).
                 </p>
               </div>
             </label>
@@ -377,7 +490,10 @@ export function ExportModal({
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#FBBF24]" />
               <span>
                 {preview.overflow}{' '}
-                {preview.overflow === 1 ? 'frase passou' : 'frases passaram'} do limite original em bytes. Use &ldquo;Encurtar excedidas&rdquo; na tabela para ajustar antes de baixar.
+                {preview.overflow === 1 ? 'frase passou' : 'frases passaram'} do limite original em bytes.{' '}
+                {(isBinary && patchMode === 'fixed-skip') || (!isBinary && skipOverflowText)
+                  ? 'Elas serão mantidas no texto original ao baixar.'
+                  : 'Use "Corrigir limite" na tabela para ajustar antes de baixar.'}
               </span>
             </div>
           )}
@@ -414,7 +530,7 @@ export function ExportModal({
               className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              {isExporting ? 'Gerando arquivo...' : `Baixar ${baseName}_ptbr${ext}`}
+              {isExporting ? 'Gerando arquivo...' : `Baixar ${targetFileName}`}
             </button>
 
             <div className="grid grid-cols-2 gap-2.5">

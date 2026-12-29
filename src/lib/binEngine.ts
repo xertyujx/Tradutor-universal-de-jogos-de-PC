@@ -753,7 +753,7 @@ export function extractStrings(
       }
     }
 
-    i = end === start ? start + 1 : end + (hasNull ? 1 : 1);
+    i = end === start ? start + 1 : end + 1;
   }
 
   return { strings: results, truncated };
@@ -827,9 +827,9 @@ export function buildPatchedBinary(
   options: {
     truncateOverflow: boolean;
     stripAccents: boolean;
+    expandOverflow?: boolean;
   }
 ): { data: Uint8Array; stats: PatchStats } {
-  const output = new Uint8Array(originalData);
   const stats: PatchStats = {
     totalTranslated: 0,
     appliedExact: 0,
@@ -841,6 +841,51 @@ export function buildPatchedBinary(
 
   // Sort by offset and guard against any overlapping byte ranges
   const ordered = [...strings].sort((a, b) => a.offset - b.offset);
+
+  // Full-expansion mode: replace every translated string with its COMPLETE text (may change file size)
+  if (options.expandOverflow) {
+    const pieces: Uint8Array[] = [];
+    let cursor = 0;
+
+    for (const entry of ordered) {
+      if (!entry.translation || entry.translation === entry.original) continue;
+      const slotEnd = entry.offset + entry.byteLength;
+      if (entry.offset < cursor || entry.offset < 0 || slotEnd > originalData.length) {
+        stats.skippedOverflowCount++;
+        continue;
+      }
+
+      stats.totalTranslated++;
+      const { bytes } = encodeString(entry.translation, entry.encoding, options.stripAccents);
+
+      if (entry.offset > cursor) {
+        pieces.push(originalData.subarray(cursor, entry.offset));
+      }
+      pieces.push(bytes);
+      stats.totalBytesChanged += bytes.length;
+
+      if (bytes.length === entry.byteLength) stats.appliedExact++;
+      else if (bytes.length < entry.byteLength) stats.appliedPadded++;
+      else stats.truncatedCount++; // tracks expanded entries count
+
+      cursor = slotEnd;
+    }
+
+    if (cursor < originalData.length) {
+      pieces.push(originalData.subarray(cursor));
+    }
+
+    const totalLen = pieces.reduce((sum, p) => sum + p.length, 0);
+    const out = new Uint8Array(totalLen);
+    let pos = 0;
+    for (const p of pieces) {
+      out.set(p, pos);
+      pos += p.length;
+    }
+    return { data: out, stats };
+  }
+
+  const output = new Uint8Array(originalData);
   let lastWrittenEnd = 0;
 
   for (const entry of ordered) {
@@ -863,10 +908,20 @@ export function buildPatchedBinary(
       }
       stats.truncatedCount++;
 
-      // Safe boundary truncation (never split UTF-8 multibyte chars or UTF-16 code units!)
+      // Safe boundary truncation (never split UTF-8 multibyte chars or UTF-16 surrogate pairs!)
       let safeLen = maxCapacity;
       if (entry.encoding === 'utf16le' || entry.encoding === 'utf16be') {
         safeLen = maxCapacity - (maxCapacity % 2);
+        if (safeLen >= 2) {
+          const lastUnit =
+            entry.encoding === 'utf16le'
+              ? bytes[safeLen - 2] | (bytes[safeLen - 1] << 8)
+              : (bytes[safeLen - 2] << 8) | bytes[safeLen - 1];
+          // Avoid leaving a dangling UTF-16 high surrogate at the end of the slot
+          if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) {
+            safeLen -= 2;
+          }
+        }
       } else if (entry.encoding === 'utf8') {
         // Walk back out of any incomplete UTF-8 continuation sequence
         while (safeLen > 0 && (bytes[safeLen] & 0xc0) === 0x80) {
@@ -1104,17 +1159,25 @@ export function extractCombinedBinaryStrings(
     maxResults: maxTotal,
   });
 
-  // Merge non-overlapping ranges, preferring UTF-16 LE when strongly valid (longer text / higher score)
+  // Merge non-overlapping ranges using sorted binary search (O(N log M) instead of O(N*M))
   const merged: ExtractedString[] = [...utf8Res.strings];
-  const occupied: Array<[number, number]> = utf8Res.strings.map((s) => [
-    s.offset,
-    s.offset + s.byteLength + s.terminatorLength,
-  ]);
+  const utf8Ranges: Array<[number, number]> = utf8Res.strings
+    .map((s): [number, number] => [s.offset, s.offset + s.byteLength + s.terminatorLength])
+    .sort((a, b) => a[0] - b[0]);
 
-  const overlaps = (start: number, end: number) => {
-    for (let i = 0; i < occupied.length; i++) {
-      const [os, oe] = occupied[i];
-      if (start < oe && end > os) return true;
+  const overlapsSorted = (start: number, end: number) => {
+    let lo = 0;
+    let hi = utf8Ranges.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [os, oe] = utf8Ranges[mid];
+      if (end <= os) {
+        hi = mid - 1;
+      } else if (start >= oe) {
+        lo = mid + 1;
+      } else {
+        return true;
+      }
     }
     return false;
   };
@@ -1122,9 +1185,8 @@ export function extractCombinedBinaryStrings(
   for (const s of utf16Res.strings) {
     const start = s.offset;
     const end = s.offset + s.byteLength + s.terminatorLength;
-    if (!overlaps(start, end)) {
+    if (!overlapsSorted(start, end)) {
       merged.push(s);
-      occupied.push([start, end]);
     }
   }
 

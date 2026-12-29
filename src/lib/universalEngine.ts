@@ -1,6 +1,7 @@
 import {
   extractPlaceholders,
   formatHexOffset,
+  stripDiacritics,
   type ExtractedString,
   type SupportedEncoding,
 } from './binEngine';
@@ -409,8 +410,24 @@ function parseDelimitedRows(text: string, delimiter: string): string[][] {
   return rows;
 }
 
+function detectCsvDelimiter(sourceText: string): string {
+  const firstLine = sourceText.split(/\r?\n/, 1)[0] || '';
+  let inQuotes = false;
+  let commas = 0;
+  let semicolons = 0;
+  for (let i = 0; i < firstLine.length; i++) {
+    const ch = firstLine[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (!inQuotes) {
+      if (ch === ',') commas++;
+      else if (ch === ';') semicolons++;
+    }
+  }
+  return semicolons > commas ? ';' : ',';
+}
+
 function parseCsvLikeFile(sourceText: string, format: 'csv' | 'tsv'): UniversalParseResult {
-  const delimiter = format === 'tsv' ? '\t' : ',';
+  const delimiter = format === 'tsv' ? '\t' : detectCsvDelimiter(sourceText);
   const lineEnding = sourceText.includes('\r\n') ? '\r\n' : '\n';
   const rows = parseDelimitedRows(sourceText, delimiter);
   const entries: StructuredEntry[] = [];
@@ -782,15 +799,31 @@ function applySpanReplacements(
         e.formatMeta?.start !== undefined &&
         e.formatMeta?.end !== undefined
     )
-    .sort((a, b) => (b.formatMeta!.start ?? 0) - (a.formatMeta!.start ?? 0));
+    .sort((a, b) => (a.formatMeta!.start ?? 0) - (b.formatMeta!.start ?? 0));
 
-  let out = sourceText;
+  if (edits.length === 0) return sourceText;
+
+  // O(N) forward chunk builder (avoids O(N^2) string slicing on large game scripts)
+  const chunks: string[] = [];
+  let cursor = 0;
   for (const edit of edits) {
     const start = edit.formatMeta!.start!;
     const end = edit.formatMeta!.end!;
-    out = out.slice(0, start) + transform(edit) + out.slice(end);
+    if (start < cursor || end < start || end > sourceText.length) continue;
+    if (start > cursor) chunks.push(sourceText.slice(cursor, start));
+    chunks.push(transform(edit));
+    cursor = end;
   }
-  return out;
+  if (cursor < sourceText.length) {
+    chunks.push(sourceText.slice(cursor));
+  }
+  return chunks.join('');
+}
+
+function escapeRpyString(text: string): string {
+  return text
+    .replace(/(?<!\\)"/g, '\\"')
+    .replace(/\r\n|\r|\n/g, '\\n');
 }
 
 export function rebuildStructuredFile(
@@ -798,10 +831,7 @@ export function rebuildStructuredFile(
   entries: StructuredEntry[],
   stripAccents = false
 ): string {
-  const clean = (s: string) =>
-    stripAccents
-      ? s.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-      : s;
+  const clean = (s: string) => (stripAccents ? stripDiacritics(s) : s);
 
   const preparedEntries = entries.map((e) =>
     e.translation ? { ...e, translation: clean(e.translation) } : e
@@ -821,6 +851,16 @@ export function rebuildStructuredFile(
   if (result.format === 'po' && result.sourceText) {
     return applySpanReplacements(result.sourceText, preparedEntries, (e) =>
       `"${escapePoString(e.translation)}"`
+    );
+  }
+  if (result.format === 'rpy' && result.sourceText) {
+    return applySpanReplacements(result.sourceText, preparedEntries, (e) =>
+      escapeRpyString(e.translation)
+    );
+  }
+  if (result.format === 'ini' && result.sourceText) {
+    return applySpanReplacements(result.sourceText, preparedEntries, (e) =>
+      e.translation.replace(/\r\n|\r|\n/g, '\\n')
     );
   }
   if (result.sourceText) {

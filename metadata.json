@@ -1,0 +1,6 @@
+{
+  "name": "BinText — Tradutor de Arquivos .BIN",
+  "description": "Ferramenta para inspecionar, extrair, traduzir para português e reempacotar arquivos binários (.bin) de jogos de PC com segurança direto no navegador.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

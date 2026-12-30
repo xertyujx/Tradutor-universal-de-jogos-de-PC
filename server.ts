@@ -297,6 +297,152 @@ app.post('/api/translate', async (req: Request, res: Response) => {
   }
 });
 
+interface AdaptBody {
+  original: string;
+  translation: string;
+  maxBytes?: number;
+  encoding?: string;
+  stripAccents?: boolean;
+  gameContext?: string;
+  targetLang?: string;
+  isStructuredBin?: boolean;
+}
+
+app.post('/api/adapt', async (req: Request, res: Response) => {
+  try {
+    const body = req.body as AdaptBody;
+    if (!body || typeof body.original !== 'string' || !body.original.trim()) {
+      res.status(400).json({ error: 'Envie o texto original para adaptar.' });
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'A chave de tradução não está configurada no painel Settings > Secrets.',
+      });
+      return;
+    }
+
+    const original = body.original.slice(0, 4000);
+    const translation =
+      typeof body.translation === 'string' && body.translation.trim()
+        ? body.translation.slice(0, 4000)
+        : original;
+    const maxBytes = Math.max(1, Number(body.maxBytes) || original.length);
+    const encoding = typeof body.encoding === 'string' ? body.encoding.slice(0, 20) : 'utf8';
+    const stripAccents = Boolean(body.stripAccents);
+    const isStructuredBin = Boolean(body.isStructuredBin);
+    const targetLang =
+      typeof body.targetLang === 'string' && body.targetLang.trim()
+        ? body.targetLang.trim().slice(0, 60)
+        : 'Português do Brasil (pt-BR)';
+    const gameContext =
+      typeof body.gameContext === 'string' && body.gameContext.trim()
+        ? body.gameContext.trim().slice(0, 300)
+        : '';
+
+    const systemInstruction = [
+      `Você é especialista em adaptação e localização segura de jogos para ${targetLang}.`,
+      'TAREFA: Crie EXATAMENTE 3 versões adaptadas da frase preservando o sentido original e todas as tags técnicas:',
+      '1. "Natural": fluida e fiel ao tom do jogo.',
+      '2. "Curta": mais enxuta para caber melhor na caixa de diálogo sem perder o sentido.',
+      isStructuredBin
+        ? '3. "Compacta": versão bem direta e equilibrada em largura de linha (respeitando quebras <br> / \\n).'
+        : `3. "Compacta": versão mais curta possível tentando caber em até ${maxBytes} bytes (${encoding}).`,
+      'Regras obrigatórias:',
+      '- Preserve EXATAMENTE todos os tokens/tags (%s, %d, %1$s, {0}, {name}, <br>, \\n, \\r, \\t, <color=...>, </color>).',
+      stripAccents
+        ? '- Não use acentos nem cedilha.'
+        : '- Use ortografia natural (evite abreviações exageradas na opção Natural).',
+      gameContext ? `Contexto do jogo: ${gameContext}` : '',
+      'Responda apenas JSON [{label, description, text}].',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const prompt = JSON.stringify({
+      original,
+      currentTranslation: translation,
+      maxBytes,
+      encoding,
+    });
+
+    const supportsMinimalThinking = /flash|lite/i.test(GEMINI_MODEL);
+    const interaction = await ai.interactions.create({
+      model: GEMINI_MODEL,
+      system_instruction: systemInstruction,
+      input: prompt,
+      store: false,
+      ...(supportsMinimalThinking
+        ? {
+            generation_config: {
+              thinking_level: 'minimal',
+            },
+          }
+        : {}),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string' },
+              description: { type: 'string' },
+              text: { type: 'string' },
+            },
+            required: ['label', 'description', 'text'],
+          },
+        },
+      },
+    });
+
+    const cleaned = (interaction.output_text?.trim() || '[]')
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const parsed = JSON.parse(cleaned);
+    if (!Array.isArray(parsed)) {
+      res.status(502).json({ error: 'Resposta inválida ao adaptar a frase.' });
+      return;
+    }
+
+    const options = parsed
+      .filter(
+        (o) =>
+          o &&
+          typeof o.label === 'string' &&
+          typeof o.text === 'string' &&
+          o.text.trim().length > 0
+      )
+      .slice(0, 3)
+      .map((o) => ({
+        label: o.label.trim().slice(0, 40),
+        description: typeof o.description === 'string' ? o.description.trim().slice(0, 140) : '',
+        text: o.text.trim().slice(0, 4000),
+      }));
+
+    res.json({ options });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('Adapt API error:', message);
+    if (/PERMISSION_DENIED|API_KEY_INVALID|403|401/i.test(message)) {
+      res.status(403).json({
+        error: 'Chave da API inválida ou sem permissão. Confira em Settings > Secrets.',
+      });
+      return;
+    }
+    if (/RESOURCE_EXHAUSTED|429|Rate limit/i.test(message)) {
+      res.status(429).json({
+        error: 'Limite temporário da IA atingido. Use as opções offline gratuitas ou aguarde alguns segundos.',
+      });
+      return;
+    }
+    res.status(500).json({ error: 'Não foi possível gerar adaptações agora.' });
+  }
+});
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 

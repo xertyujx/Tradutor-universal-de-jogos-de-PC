@@ -16,6 +16,7 @@ import {
   Square,
   Trash2,
   Upload,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -52,6 +53,8 @@ import { CatalogHub } from './components/CatalogHub';
 import type { CatalogMethod, CatalogPackEntry } from './lib/catalogStore';
 import { LineCollabModal } from './components/LineCollabModal';
 import { GoogleBatchModal } from './components/GoogleBatchModal';
+import { AdaptPhraseModal } from './components/AdaptPhraseModal';
+import { analyzePhraseSafety } from './lib/phraseAdapter';
 import {
   translateBatchWithGoogle,
   type TranslateEngine,
@@ -168,6 +171,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [page, setPage] = useState(0);
+  const [adaptModalEntry, setAdaptModalEntry] = useState<StructuredEntry | null>(null);
   const [gameContext, setGameContext] = useState('');
   const [showContextRow, setShowContextRow] = useState(false);
 
@@ -322,6 +326,7 @@ export default function App() {
 
       setCollabMap(loadCollabMap(fileAnalysis.fingerprint));
       setCollabModalEntry(null);
+      setAdaptModalEntry(null);
       setShowClearModal(false);
       setShowGoogleModal(false);
       byteStatsCacheRef.current.clear();
@@ -2844,7 +2849,7 @@ export default function App() {
                           <th className="py-2.5 px-3 w-[36%]">Original</th>
                           <th className="py-2.5 px-3 w-[38%]">Tradução (PT-BR)</th>
                           <th className="py-2.5 px-3 w-[124px] text-right">Bytes</th>
-                          <th className="py-2.5 pl-3 pr-6 w-[92px] text-right">Ações</th>
+                          <th className="py-2.5 pl-3 pr-6 w-[122px] text-right">Ações</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#1C202A]">
@@ -2857,6 +2862,16 @@ export default function App() {
                           const meta = collabMap[item.id];
                           const reviewStatus = meta?.status ?? (hasTrans ? 'translated' : 'pending');
                           const collabCount = (meta?.comments?.length ?? 0) + (meta?.suggestions?.length ?? 0);
+                          const safetyCheck = hasTrans
+                            ? analyzePhraseSafety(
+                                item.original,
+                                item.translation,
+                                item.encoding,
+                                item.byteLength,
+                                stripAccents,
+                                isStructuredBin
+                              )
+                            : null;
 
                           return (
                             <tr
@@ -2951,6 +2966,16 @@ export default function App() {
                                     Caracteres fora de {ENCODING_LABELS[item.encoding]}.
                                   </p>
                                 )}
+                                {safetyCheck &&
+                                  stat &&
+                                  stat.missing.length === 0 &&
+                                  (safetyCheck.brokenTags.length > 0 ||
+                                    safetyCheck.hasWidthWarning ||
+                                    (safetyCheck.hasLineBreakMismatch && isStructuredBin)) && (
+                                    <p className="mt-1 text-[11px] text-[#FBBF24]">
+                                      {safetyCheck.warningMessage}
+                                    </p>
+                                  )}
                               </td>
 
                               <td className="py-3 px-3 text-right font-mono tabular-nums">
@@ -2978,6 +3003,15 @@ export default function App() {
 
                               <td className="py-3 pl-3 pr-6 text-right">
                                 <div className="inline-flex items-center justify-end gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setAdaptModalEntry(item)}
+                                    title="Adaptar frase com segurança (offline grátis + IA opcional)"
+                                    className="p-1.5 rounded-md text-[#94A0B2] hover:text-[#60A5FA] hover:bg-[#1E232E] transition-colors cursor-pointer"
+                                    aria-label="Adaptar frase"
+                                  >
+                                    <Wand2 className="w-3.5 h-3.5" />
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={() => setCollabModalEntry(item)}
@@ -3121,6 +3155,17 @@ export default function App() {
           onUpdateMeta={handleUpdateCollabMeta}
           onApplyTranslation={updateTranslation}
           onClose={() => setCollabModalEntry(null)}
+        />
+      )}
+
+      {adaptModalEntry && (
+        <AdaptPhraseModal
+          entry={adaptModalEntry}
+          stripAccents={stripAccents}
+          isStructuredBin={isStructuredBin}
+          gameContext={gameContext}
+          onApply={updateTranslation}
+          onClose={() => setAdaptModalEntry(null)}
         />
       )}
 

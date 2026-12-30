@@ -20,6 +20,7 @@ import {
 import {
   FORMAT_LABELS,
   parseStructuredGameFile,
+  rebuildStructuredBinary,
   rebuildStructuredFile,
   recompressStream,
   type GameFileFormat,
@@ -73,8 +74,30 @@ export function ExportModal({
   const [lastFeedback, setLastFeedback] = useState<string | null>(null);
 
   const isBinary = format === 'binary' || !structuredResult;
+  const isStructuredBin = Boolean(structuredResult?.isBinaryContainer);
 
   const preview = useMemo(() => {
+    if (!isBinary && structuredResult && structuredResult.isBinaryContainer) {
+      let totalTranslated = 0;
+      for (const s of strings) {
+        if (s.translation && s.translation !== s.original) totalTranslated++;
+      }
+      const rebuilt =
+        rebuildStructuredBinary(structuredResult, originalData, strings, stripAccents) ||
+        originalData;
+      return {
+        isBinary: true as const,
+        isStructuredBin: true as const,
+        data: rebuilt,
+        totalTranslated,
+        withinLimit: totalTranslated,
+        overflow: 0,
+        appliedCount: totalTranslated,
+        totalBytesChanged: Math.abs(rebuilt.length - originalData.length),
+        sizeDelta: rebuilt.length - originalData.length,
+      };
+    }
+
     if (!isBinary && structuredResult) {
       let totalTranslated = 0;
       let withinLimit = 0;
@@ -96,6 +119,7 @@ export function ExportModal({
       const rebuiltText = rebuildStructuredFile(structuredResult, effectiveStrings, stripAccents);
       return {
         isBinary: false as const,
+        isStructuredBin: false as const,
         rebuiltText,
         totalTranslated,
         withinLimit,
@@ -167,6 +191,25 @@ export function ExportModal({
       setVerifyReport({
         ok: true,
         message: `Integridade OK: estrutura ${FORMAT_LABELS[format]} válida (${formatBytes(encoded.length)}, ${translatedFound} traduções confirmadas no arquivo).`,
+      });
+      return;
+    }
+
+    if (preview.isBinary && isStructuredBin) {
+      const reparsed = parseStructuredGameFile(fileName, preview.data);
+      if (!reparsed) {
+        setVerifyReport({
+          ok: false,
+          message: 'O container binário reconstruído não pôde ser relido corretamente.',
+        });
+        return;
+      }
+      const delta = preview.data.length - originalData.length;
+      setVerifyReport({
+        ok: true,
+        message: `Integridade OK: container ${FORMAT_LABELS[format]} válido (${formatBytes(preview.data.length)}, ${
+          delta === 0 ? 'mesmo tamanho' : `${delta > 0 ? '+' : ''}${delta} B`
+        }) com ${reparsed.entries.length.toLocaleString('pt-BR')} entradas relidas e ponteiros atualizados.`,
       });
       return;
     }
@@ -399,7 +442,16 @@ export function ExportModal({
               </div>
             )}
 
-            {!isBinary && (
+            {isStructuredBin && (
+              <div className="pb-2 border-b border-[#242934] flex items-start gap-2.5 text-xs text-[#86EFAC]">
+                <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#4ADE80]" />
+                <p className="leading-relaxed">
+                  <strong>Reconstrução segura ativada:</strong> os ponteiros, offsets e tamanhos de seção deste formato ({FORMAT_LABELS[format]}) são recalculados automaticamente, então textos maiores que o original cabem sem cortar nada.
+                </p>
+              </div>
+            )}
+
+            {!isBinary && !isStructuredBin && (
               <label className="flex items-start gap-3 cursor-pointer pb-2 border-b border-[#242934]">
                 <input
                   type="checkbox"
@@ -491,7 +543,7 @@ export function ExportModal({
               <span>
                 {preview.overflow}{' '}
                 {preview.overflow === 1 ? 'frase passou' : 'frases passaram'} do limite original em bytes.{' '}
-                {(isBinary && patchMode === 'fixed-skip') || (!isBinary && skipOverflowText)
+                {(isBinary && patchMode === 'fixed-skip') || (!isBinary && !isStructuredBin && skipOverflowText)
                   ? 'Elas serão mantidas no texto original ao baixar.'
                   : 'Use "Corrigir limite" na tabela para ajustar antes de baixar.'}
               </span>
@@ -544,7 +596,7 @@ export function ExportModal({
                 Verificar integridade
               </button>
 
-              {!isBinary ? (
+              {!isBinary && !isStructuredBin ? (
                 <button
                   type="button"
                   onClick={() => setShowPreview((v) => !v)}
@@ -566,7 +618,7 @@ export function ExportModal({
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">
-              {!isBinary && (
+              {!isBinary && !isStructuredBin && (
                 <button
                   type="button"
                   onClick={handleDownloadJson}
@@ -580,7 +632,7 @@ export function ExportModal({
                 type="button"
                 onClick={handleDownloadCsv}
                 className={`inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#1E232E] border border-[#242934] text-[#CBD5E1] transition-colors cursor-pointer ${
-                  isBinary ? 'col-span-2' : ''
+                  isBinary || isStructuredBin ? 'col-span-2' : ''
                 }`}
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />

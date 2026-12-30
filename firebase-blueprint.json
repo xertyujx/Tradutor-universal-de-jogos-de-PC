@@ -1,0 +1,176 @@
+{
+  "entities": {
+    "CatalogGame": {
+      "title": "CatalogGame",
+      "description": "Metadados de um jogo traduzido publicado no catálogo pesquisável da comunidade.",
+      "type": "object",
+      "properties": {
+        "gameTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Nome do jogo traduzido."
+        },
+        "gameTitleLower": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Nome do jogo em minúsculas para busca."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["PC", "Steam", "GOG", "Epic", "Itch.io", "Console", "Emulador", "Outro"],
+          "description": "Plataforma do jogo."
+        },
+        "engineOrFormat": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Formato ou engine do arquivo (ex.: BIN, JSON, Ren'Py, XML)."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Nome do arquivo de idioma traduzido."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30,
+          "description": "Versão do jogo ou da tradução."
+        },
+        "language": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "description": "Idioma de destino (ex.: pt-BR)."
+        },
+        "translationMethod": {
+          "type": "string",
+          "enum": ["ai", "google", "hybrid", "manual"],
+          "description": "Método usado na tradução."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "Instruções curtas de instalação ou notas."
+        },
+        "totalStrings": {
+          "type": "integer",
+          "description": "Total de strings do arquivo."
+        },
+        "translatedStrings": {
+          "type": "integer",
+          "description": "Quantidade de strings traduzidas."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public", "private"],
+          "description": "Visibilidade do registro no catálogo."
+        },
+        "hasInlinePack": {
+          "type": "boolean",
+          "description": "Indica se as frases traduzidas estão salvas em chunks no Firestore."
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 300,
+          "pattern": "^(|https?://.+)$",
+          "description": "Link externo opcional para download do patch."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Apelido público do autor da tradução (sem email)."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do usuário proprietário."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Número de documentos de chunk salvos na subcoleção chunks."
+        },
+        "downloads": {
+          "type": "integer",
+          "description": "Contador de downloads/aplicações."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na criação."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na última atualização."
+        }
+      },
+      "required": [
+        "gameTitle",
+        "gameTitleLower",
+        "platform",
+        "engineOrFormat",
+        "fileName",
+        "version",
+        "language",
+        "translationMethod",
+        "description",
+        "totalStrings",
+        "translatedStrings",
+        "visibility",
+        "hasInlinePack",
+        "externalUrl",
+        "authorName",
+        "ownerId",
+        "chunkCount",
+        "downloads",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CatalogChunk": {
+      "title": "CatalogChunk",
+      "description": "Bloco paginado de entradas traduzidas pertencente a um jogo no catálogo.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Índice sequencial do bloco (0..49)."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do proprietário (igual ao documento pai)."
+        },
+        "entries": {
+          "type": "array",
+          "description": "Lista limitada (máx. 400 itens) de mapas { id, original, translation }."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na criação."
+        }
+      },
+      "required": ["index", "ownerId", "entries", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/catalogGames/{gameId}": {
+      "schema": { "$ref": "#/entities/CatalogGame" },
+      "description": "Catálogo pesquisável de jogos traduzidos com metadados públicos e sem PII."
+    },
+    "/catalogGames/{gameId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CatalogChunk" },
+      "description": "Subcoleção de blocos de tradução (até 400 frases por bloco) para baixar ou aplicar direto no BinText."
+    }
+  }
+}

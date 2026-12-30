@@ -223,6 +223,56 @@ export function detectFileSignature(data: Uint8Array): FileSignatureInfo {
     .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
     .join(' ');
 
+  if (
+    bytesMatch(data, [
+      0x0e, 0x14, 0x74, 0x75, 0x67, 0x4a, 0x03, 0xfc,
+      0x4a, 0x15, 0x90, 0x9d, 0xc3, 0x37, 0x7f, 0x1b,
+    ])
+  ) {
+    return {
+      name: 'Unreal Engine .locres (Localização)',
+      category: 'engine',
+      hexPreview,
+    };
+  }
+  if (bytesMatch(data, [0x4d, 0x73, 0x67, 0x53, 0x74, 0x64, 0x42, 0x6e])) {
+    return {
+      name: 'Nintendo MSBT (MsgStdBn)',
+      category: 'engine',
+      hexPreview,
+    };
+  }
+  if (bytesMatch(data, [0x4d, 0x45, 0x53, 0x47, 0x62, 0x6d, 0x67, 0x31])) {
+    return {
+      name: 'Nintendo BMG (MESGbmg1)',
+      category: 'engine',
+      hexPreview,
+    };
+  }
+  if (bytesMatch(data, [0x54, 0x4b, 0x45, 0x59]) || bytesMatch(data, [0x54, 0x4b, 0x45, 0x59], 4)) {
+    return {
+      name: 'Rockstar GXT (GTA Text Table)',
+      category: 'engine',
+      hexPreview,
+    };
+  }
+  if (data.length >= 64) {
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const ver = dv.getUint32(0, true);
+    const count = dv.getUint32(4, true);
+    const tbl = dv.getUint32(8, true);
+    const p0 = dv.getUint32(12, true);
+    const p1 = dv.getUint32(16, true);
+    const p2 = dv.getUint32(20, true);
+    const p3 = dv.getUint32(24, true);
+    if (ver === 1 && tbl === 28 && count > 0 && count <= 200000 && p0 === 28 + count * 32 && p0 < p1 && p1 <= p2 && p2 <= p3 && p3 < data.length) {
+      return {
+        name: `CosmosTextDB (Tabela Binária UTF-16LE · ${count.toLocaleString('pt-BR')} entradas)`,
+        category: 'engine',
+        hexPreview,
+      };
+    }
+  }
   if (bytesMatch(data, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07])) {
     return {
       name: 'Arquivo compactado RAR',

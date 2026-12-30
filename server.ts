@@ -15,6 +15,11 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '5mb' }));
 
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const rawModelEnv = (process.env.GEMINI_MODEL || '').trim();
+const GEMINI_MODEL =
+  rawModelEnv && /^[a-zA-Z0-9._-]+$/.test(rawModelEnv) ? rawModelEnv : DEFAULT_GEMINI_MODEL;
+
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
@@ -179,15 +184,20 @@ app.post('/api/translate', async (req: Request, res: Response) => {
         : sanitized.map((item, idx) => ({ i: idx, t: item.text }));
     const prompt = JSON.stringify(promptPayload);
 
+    const supportsMinimalThinking = /flash|lite/i.test(GEMINI_MODEL);
     const callModel = () =>
       ai.interactions.create({
-        model: 'gemini-3.5-flash-lite',
+        model: GEMINI_MODEL,
         system_instruction: systemInstruction,
         input: prompt,
         store: false,
-        generation_config: {
-          thinking_level: 'minimal',
-        },
+        ...(supportsMinimalThinking
+          ? {
+              generation_config: {
+                thinking_level: 'minimal',
+              },
+            }
+          : {}),
         response_format: {
           type: 'text',
           mime_type: 'application/json',

@@ -1,0 +1,205 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidExternalUrl(url) {
+      return url is string && url.size() <= 300 && (url == '' || url.matches('^https?://.+'));
+    }
+
+    function isValidCatalogGame(data) {
+      return data.keys().hasAll([
+          'gameTitle',
+          'gameTitleLower',
+          'platform',
+          'engineOrFormat',
+          'fileName',
+          'version',
+          'language',
+          'translationMethod',
+          'description',
+          'totalStrings',
+          'translatedStrings',
+          'visibility',
+          'hasInlinePack',
+          'externalUrl',
+          'authorName',
+          'ownerId',
+          'chunkCount',
+          'downloads',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'gameTitle',
+          'gameTitleLower',
+          'platform',
+          'engineOrFormat',
+          'fileName',
+          'version',
+          'language',
+          'translationMethod',
+          'description',
+          'totalStrings',
+          'translatedStrings',
+          'visibility',
+          'hasInlinePack',
+          'externalUrl',
+          'authorName',
+          'ownerId',
+          'chunkCount',
+          'downloads',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.gameTitle is string && data.gameTitle.size() >= 1 && data.gameTitle.size() <= 120
+        && data.gameTitleLower is string && data.gameTitleLower.size() >= 1 && data.gameTitleLower.size() <= 120
+        && data.platform in ['PC', 'Steam', 'GOG', 'Epic', 'Itch.io', 'Console', 'Emulador', 'Outro']
+        && data.engineOrFormat is string && data.engineOrFormat.size() >= 1 && data.engineOrFormat.size() <= 40
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 160
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 30
+        && data.language is string && data.language.size() >= 2 && data.language.size() <= 40
+        && data.translationMethod in ['ai', 'google', 'hybrid', 'manual']
+        && data.description is string && data.description.size() <= 600
+        && data.totalStrings is int && data.totalStrings >= 0 && data.totalStrings <= 500000
+        && data.translatedStrings is int && data.translatedStrings >= 0 && data.translatedStrings <= 500000
+        && data.visibility in ['public', 'private']
+        && data.hasInlinePack is bool
+        && isValidExternalUrl(data.externalUrl)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 50
+        && data.downloads is int && data.downloads >= 0 && data.downloads <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogChunk(data) {
+      return data.keys().hasAll(['index', 'ownerId', 'entries', 'createdAt'])
+        && data.keys().hasOnly(['index', 'ownerId', 'entries', 'createdAt'])
+        && data.index is int && data.index >= 0 && data.index <= 49
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.entries is list && data.entries.size() >= 1 && data.entries.size() <= 400
+        && data.entries[0] is map
+        && data.createdAt is timestamp;
+    }
+
+    match /catalogGames/{gameId} {
+      allow get: if isValidId(gameId)
+        && (existing().visibility == 'public' || (isSignedIn() && existing().ownerId == request.auth.uid));
+
+      allow list: if existing().visibility == 'public'
+        || (isSignedIn() && existing().ownerId == request.auth.uid);
+
+      allow create: if isVerified()
+        && isValidId(gameId)
+        && isValidCatalogGame(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().downloads == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidCatalogGame(incoming())
+        && isVerified()
+        && isValidId(gameId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner edits game details
+          (existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'gameTitle',
+              'gameTitleLower',
+              'platform',
+              'engineOrFormat',
+              'fileName',
+              'version',
+              'language',
+              'translationMethod',
+              'description',
+              'totalStrings',
+              'translatedStrings',
+              'visibility',
+              'hasInlinePack',
+              'externalUrl',
+              'authorName',
+              'chunkCount',
+              'updatedAt'
+            ]))
+          ||
+          // Action 2: Community member increments download counter by +1 on a public entry
+          (existing().visibility == 'public'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['downloads', 'updatedAt'])
+            && incoming().downloads == existing().downloads + 1)
+        );
+
+      allow delete: if isVerified()
+        && isValidId(gameId)
+        && existing().ownerId == request.auth.uid;
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(gameId)
+          && isValidId(chunkId)
+          && (
+            get(/databases/$(database)/documents/catalogGames/$(gameId)).data.visibility == 'public'
+            || (isSignedIn() && get(/databases/$(database)/documents/catalogGames/$(gameId)).data.ownerId == request.auth.uid)
+          );
+
+        allow list: if isValidId(gameId)
+          && (
+            get(/databases/$(database)/documents/catalogGames/$(gameId)).data.visibility == 'public'
+            || (isSignedIn() && get(/databases/$(database)/documents/catalogGames/$(gameId)).data.ownerId == request.auth.uid)
+          );
+
+        allow create: if isVerified()
+          && isValidId(gameId)
+          && isValidId(chunkId)
+          && isValidCatalogChunk(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/catalogGames/$(gameId)).data.ownerId == request.auth.uid;
+
+        allow update: if isValidCatalogChunk(incoming())
+          && isVerified()
+          && isValidId(gameId)
+          && isValidId(chunkId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && get(/databases/$(database)/documents/catalogGames/$(gameId)).data.ownerId == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['entries', 'index']);
+
+        allow delete: if isVerified()
+          && isValidId(gameId)
+          && isValidId(chunkId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/catalogGames/$(gameId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}

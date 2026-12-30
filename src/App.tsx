@@ -48,6 +48,8 @@ import { HexViewer } from './components/HexViewer';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { ExportModal } from './components/ExportModal';
 import { CommunityHub } from './components/CommunityHub';
+import { CatalogHub } from './components/CatalogHub';
+import type { CatalogMethod, CatalogPackEntry } from './lib/catalogStore';
 import { LineCollabModal } from './components/LineCollabModal';
 import { GoogleBatchModal } from './components/GoogleBatchModal';
 import {
@@ -78,7 +80,7 @@ import {
   type TranslationMemoryEntry,
 } from './lib/communityStore';
 
-type ActiveTab = 'strings' | 'hex' | 'diagnostics' | 'community';
+type ActiveTab = 'strings' | 'hex' | 'diagnostics' | 'catalog' | 'community';
 type StatusFilter = 'all' | 'pending' | 'translated' | 'reviewed' | 'approved' | 'overflow';
 type BinaryScanMode = SupportedEncoding | 'auto-multi';
 
@@ -210,6 +212,7 @@ export default function App() {
   >(new Map());
 
   const isBinary = fileFormat === 'binary';
+  const isStructuredBin = Boolean(structuredResult?.isBinaryContainer);
 
   const loadTranslationsFromStorage = useCallback((fingerprint: string): Record<string, string> => {
     try {
@@ -718,8 +721,10 @@ export default function App() {
     for (const s of strings) {
       if (s.translation && s.translation.trim() !== '') {
         translated++;
-        const st = byteStatsById.get(s.id);
-        if (st && st.diff > 0) overflow++;
+        if (!isStructuredBin) {
+          const st = byteStatsById.get(s.id);
+          if (st && st.diff > 0) overflow++;
+        }
       } else {
         pending++;
       }
@@ -728,7 +733,65 @@ export default function App() {
       if (meta?.status === 'approved') approved++;
     }
     return { total: strings.length, translated, pending, overflow, reviewed, approved };
-  }, [strings, byteStatsById, collabMap]);
+  }, [strings, byteStatsById, collabMap, isStructuredBin]);
+
+  // Count empty lines whose exact trimmed original text already has a translation in this file
+  const duplicateFillableCount = useMemo(() => {
+    const known = new Set<string>();
+    for (const s of strings) {
+      if (s.translation && s.translation.trim() !== '') {
+        const key = s.original.trim();
+        if (key) known.add(key);
+      }
+    }
+    if (known.size === 0) return 0;
+    let count = 0;
+    for (const s of strings) {
+      if ((!s.translation || s.translation.trim() === '') && known.has(s.original.trim())) {
+        count++;
+      }
+    }
+    return count;
+  }, [strings]);
+
+  const handlePropagateDuplicates = useCallback(() => {
+    const dict = new Map<string, string>();
+    for (const s of strings) {
+      if (s.translation && s.translation.trim() !== '') {
+        const key = s.original.trim();
+        if (key && !dict.has(key)) {
+          dict.set(key, s.translation);
+        }
+      }
+    }
+    if (dict.size === 0) return;
+
+    let applied = 0;
+    const author = translatorName.trim() || 'Duplicada';
+    const metaUpdates: Record<string, LineCollabMeta> = {};
+    const updated = strings.map((s) => {
+      if (s.translation && s.translation.trim() !== '') return s;
+      const hit = dict.get(s.original.trim());
+      if (!hit) return s;
+      applied++;
+      const cur = ensureCollabMeta(collabMap[s.id], true);
+      metaUpdates[s.id] = {
+        ...cur,
+        status: cur.status === 'pending' ? 'translated' : cur.status,
+        author: cur.author || author,
+        updatedAt: Date.now(),
+      };
+      return { ...s, translation: hit };
+    });
+
+    if (applied > 0) {
+      setStrings(updated);
+      setCollabMap((prev) => ({ ...prev, ...metaUpdates }));
+      setBannerNotice(
+        `${applied.toLocaleString('pt-BR')} ${applied === 1 ? 'fala repetida preenchida' : 'falas repetidas preenchidas'} (nenhuma tradução existente foi sobrescrita).`
+      );
+    }
+  }, [collabMap, strings, translatorName]);
 
   const filteredStrings = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1586,6 +1649,56 @@ export default function App() {
     [translatorName]
   );
 
+  const handleApplyCatalogEntries = useCallback(
+    (entries: CatalogPackEntry[], gameTitle: string) => {
+      if (entries.length === 0 || strings.length === 0) return 0;
+      const byId = new Map<string, string>();
+      const byOrig = new Map<string, string>();
+      for (const e of entries) {
+        if (!e.translation) continue;
+        if (e.id) byId.set(e.id, e.translation);
+        if (e.original) byOrig.set(e.original, e.translation);
+      }
+      let applied = 0;
+      const updated = strings.map((s) => {
+        const found = byId.get(s.id) ?? byOrig.get(s.original);
+        if (found !== undefined) {
+          applied++;
+          return { ...s, translation: found };
+        }
+        return s;
+      });
+      if (applied > 0) {
+        setStrings(updated);
+        const updatedIds = new Set(
+          updated.filter((s, idx) => s.translation !== strings[idx]?.translation).map((s) => s.id)
+        );
+        if (updatedIds.size > 0) {
+          setCollabMap((prev) => {
+            const next = { ...prev };
+            updatedIds.forEach((id) => {
+              const cur = ensureCollabMeta(next[id], true);
+              next[id] = {
+                ...cur,
+                status: cur.status === 'pending' ? 'translated' : cur.status,
+                author: cur.author || 'Catálogo',
+                updatedAt: Date.now(),
+              };
+            });
+            return next;
+          });
+        }
+        setBannerError(null);
+        setBannerNotice(`${applied.toLocaleString('pt-BR')} traduções de "${gameTitle}" aplicadas ao arquivo aberto.`);
+        setActiveTab('strings');
+      } else {
+        setBannerError(`Nenhuma frase de "${gameTitle}" coincidiu com o arquivo aberto.`);
+      }
+      return applied;
+    },
+    [strings]
+  );
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
@@ -1779,6 +1892,17 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => setActiveTab('catalog')}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'catalog'
+                    ? 'border-[#3B82F6] text-[#F8FAFC] font-medium'
+                    : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
+                }`}
+              >
+                Catálogo
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveTab('community')}
                 className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'community'
@@ -1795,12 +1919,23 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveTab('strings')}
                 className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  activeTab !== 'community'
+                  activeTab !== 'community' && activeTab !== 'catalog'
                     ? 'border-[#3B82F6] text-[#F8FAFC] font-medium'
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
                 Início
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('catalog')}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'catalog'
+                    ? 'border-[#3B82F6] text-[#F8FAFC] font-medium'
+                    : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
+                }`}
+              >
+                Catálogo
               </button>
               <button
                 type="button"
@@ -1854,7 +1989,56 @@ export default function App() {
       )}
 
       {/* Main Content */}
-      {activeTab === 'community' && !hasFile ? (
+      {activeTab === 'catalog' && !hasFile ? (
+        <main className="flex-1 flex flex-col min-h-0">
+          {(bannerError || bannerNotice) && (
+            <div className="px-6 pt-3 space-y-2">
+              {bannerError && (
+                <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-md bg-[#DC2626]/10 border border-[#DC2626]/30 text-xs text-[#FCA5A5]">
+                  <span>{bannerError}</span>
+                  <button type="button" onClick={() => setBannerError(null)} className="hover:text-white cursor-pointer" aria-label="Fechar erro">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+              {bannerNotice && (
+                <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-md bg-[#16A34A]/10 border border-[#16A34A]/30 text-xs text-[#86EFAC]">
+                  <span>{bannerNotice}</span>
+                  <button type="button" onClick={() => setBannerNotice(null)} className="hover:text-white cursor-pointer" aria-label="Fechar aviso">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          <CatalogHub
+            hasFile={false}
+            fileName=""
+            fileFormat={fileFormat}
+            strings={[]}
+            translatedCount={0}
+            defaultAuthor={translatorName}
+            defaultMethod={
+              (workspaceMode === 'manual'
+                ? 'manual'
+                : translateEngine === 'google-hybrid'
+                  ? 'hybrid'
+                  : translateEngine === 'google'
+                    ? 'google'
+                    : 'ai') as CatalogMethod
+            }
+            onApplyEntries={handleApplyCatalogEntries}
+            onNotify={(msg) => {
+              setBannerError(null);
+              setBannerNotice(msg);
+            }}
+            onError={(msg) => {
+              setBannerNotice(null);
+              setBannerError(msg);
+            }}
+          />
+        </main>
+      ) : activeTab === 'community' && !hasFile ? (
         <main className="flex-1 flex flex-col min-h-0">
           {(bannerError || bannerNotice) && (
             <div className="px-6 pt-3 space-y-2">
@@ -1954,8 +2138,9 @@ export default function App() {
               <span className="text-base font-medium text-[#F1F5F9]">
                 Clique para escolher ou arraste o arquivo aqui
               </span>
-              <span className="mt-2 text-xs text-[#94A0B2] max-w-lg leading-relaxed">
-                .bin · .dat · .json · .xml · .resx · .csv · .tsv · .po · .ini · .cfg · .lang · .rpy · .srt · .vtt · .txt
+              <span className="mt-2 text-xs text-[#94A0B2] max-w-2xl leading-relaxed">
+                Binários: .bin · .bim · .dat · .locres · .msbt · .bmg · .fmg · CosmosTextDB<br />
+                Texto & Scripts: .json · .arb · .xcstrings · .xml · .xliff · .resx · .tmx · .ts (Qt) · .csv · .tsv · .po · .yaml · .toml · .ini · .lang · .strings · .lua · .rpy · .ks · .dlg · .srt · .ass · .vtt · .tbl · .txt
               </span>
             </button>
 
@@ -1987,21 +2172,21 @@ export default function App() {
 
             <div className="mt-14 pt-8 border-t border-[#242934] grid grid-cols-1 sm:grid-cols-3 gap-6 text-left">
               <div>
-                <p className="text-sm font-medium text-[#F1F5F9]">Todos os formatos de PC</p>
+                <p className="text-sm font-medium text-[#F1F5F9]">Todos os formatos de jogos</p>
                 <p className="mt-1.5 text-xs text-[#94A0B2] leading-relaxed">
-                  Lê JSON, XML, CSV, PO, INI, Ren’Py, legendas SRT e binários (UTF-8 + UTF-16 LE juntos), exportando no mesmo formato.
+                  Lê containers binários (Unreal .locres, Nintendo .msbt/.bmg, FromSoft .fmg, CosmosTextDB) e mais de 20 formatos de texto e legendas, exportando no mesmo formato.
                 </p>
               </div>
               <div>
                 <p className="text-sm font-medium text-[#F1F5F9]">Auto-tradução com limite</p>
                 <p className="mt-1.5 text-xs text-[#94A0B2] leading-relaxed">
-                  Traduz o arquivo inteiro em lotes e encurta automaticamente qualquer frase que passe do tamanho original em bytes.
+                  Traduz o arquivo inteiro em lotes, recalcula ponteiros automaticamente em containers binários e encurta frases quando o formato exige tamanho fixo.
                 </p>
               </div>
               <div>
                 <p className="text-sm font-medium text-[#F1F5F9]">Descompressão e hex</p>
                 <p className="mt-1.5 text-xs text-[#94A0B2] leading-relaxed">
-                  Detecta GZIP/Zlib para descomprimir no navegador, mantém tokens como %s e &#123;0&#125; e protege ponteiros com 0x00.
+                  Detecta GZIP/Zlib e arquivos binários mesmo com extensão .json ou .bim, mantém tokens como %s e &#123;0&#125; e inclui inspetor hexadecimal.
                 </p>
               </div>
             </div>
@@ -2189,6 +2374,33 @@ export default function App() {
                 onSelectEncoding={(enc) => {
                   setEncodingMode(enc);
                   setActiveTab('strings');
+                }}
+              />
+            ) : activeTab === 'catalog' ? (
+              <CatalogHub
+                hasFile={true}
+                fileName={analysis!.fileName}
+                fileFormat={fileFormat}
+                strings={strings}
+                translatedCount={summary.translated}
+                defaultAuthor={translatorName}
+                defaultMethod={
+                  (workspaceMode === 'manual'
+                    ? 'manual'
+                    : translateEngine === 'google-hybrid'
+                      ? 'hybrid'
+                      : translateEngine === 'google'
+                        ? 'google'
+                        : 'ai') as CatalogMethod
+                }
+                onApplyEntries={handleApplyCatalogEntries}
+                onNotify={(msg) => {
+                  setBannerError(null);
+                  setBannerNotice(msg);
+                }}
+                onError={(msg) => {
+                  setBannerNotice(null);
+                  setBannerError(msg);
                 }}
               />
             ) : activeTab === 'community' ? (
@@ -2438,6 +2650,19 @@ export default function App() {
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         Limpar
+                      </button>
+                    )}
+
+                    {duplicateFillableCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={autoBusy || isTranslatingBatch}
+                        onClick={handlePropagateDuplicates}
+                        title="Preenche apenas linhas vazias que tenham o mesmo texto original de outra fala já traduzida"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#16A34A]/15 hover:bg-[#16A34A]/25 border border-[#16A34A]/40 text-[#86EFAC] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Replicar repetidas ({duplicateFillableCount.toLocaleString('pt-BR')})
                       </button>
                     )}
 

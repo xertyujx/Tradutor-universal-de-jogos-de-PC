@@ -56,6 +56,15 @@ import { GoogleBatchModal } from './components/GoogleBatchModal';
 import { AdaptPhraseModal } from './components/AdaptPhraseModal';
 import { analyzePhraseSafety } from './lib/phraseAdapter';
 import {
+  TARGET_LANGUAGES,
+  UI_LANG_LABELS,
+  UI_STRINGS,
+  detectInitialTargetLang,
+  detectInitialUiLang,
+  getTargetLanguage,
+  type UiLang,
+} from './lib/i18n';
+import {
   translateBatchWithGoogle,
   type TranslateEngine,
 } from './lib/externalTranslate';
@@ -171,6 +180,12 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [page, setPage] = useState(0);
+  const [uiLang, setUiLang] = useState<UiLang>(() => detectInitialUiLang());
+  const [targetLangCode, setTargetLangCode] = useState<string>(() =>
+    detectInitialTargetLang(detectInitialUiLang())
+  );
+  const targetLang = useMemo(() => getTargetLanguage(targetLangCode), [targetLangCode]);
+  const t = UI_STRINGS[uiLang];
   const [adaptModalEntry, setAdaptModalEntry] = useState<StructuredEntry | null>(null);
   const [gameContext, setGameContext] = useState('');
   const [showContextRow, setShowContextRow] = useState(false);
@@ -862,7 +877,11 @@ export default function App() {
         if (cancelAutoRef.current || signal?.aborted) {
           throw new DOMException('Operação cancelada pelo usuário.', 'AbortError');
         }
-        return await translateBatchWithGoogle(items, { glossary, signal, targetLang: 'pt' });
+        return await translateBatchWithGoogle(items, {
+          glossary,
+          signal,
+          targetLang: targetLang.googleCode,
+        });
       }
 
       let lastErr: Error | null = null;
@@ -878,7 +897,7 @@ export default function App() {
             signal,
             body: JSON.stringify({
               strings: items,
-              targetLang: 'Português do Brasil (pt-BR)',
+              targetLang: targetLang.aiName,
               gameContext: gameContext.trim(),
               stripAccents,
               strictLimit: opts.shortenMode ? true : strictLimit,
@@ -938,7 +957,7 @@ export default function App() {
 
       throw lastErr || new Error('Falha ao traduzir.');
     },
-    [gameContext, glossary, stripAccents, strictLimit, translateEngine]
+    [gameContext, glossary, stripAccents, strictLimit, translateEngine, targetLang]
   );
 
   // Shorten overflowing entries using deduplication + parallel AI workers (up to 2 passes)
@@ -1871,7 +1890,7 @@ export default function App() {
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
-                Strings
+                {t.tabStrings}
               </button>
               <button
                 type="button"
@@ -1882,7 +1901,7 @@ export default function App() {
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
-                Hexadecimal
+                {t.tabHex}
               </button>
               <button
                 type="button"
@@ -1893,7 +1912,7 @@ export default function App() {
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
-                Diagnóstico
+                {t.tabDiagnostics}
               </button>
               <button
                 type="button"
@@ -1904,7 +1923,7 @@ export default function App() {
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
-                Catálogo
+                {t.tabCatalog}
               </button>
               <button
                 type="button"
@@ -1915,7 +1934,7 @@ export default function App() {
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
-                Comunidade
+                {t.tabCommunity}
               </button>
             </>
           ) : (
@@ -1929,7 +1948,7 @@ export default function App() {
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
-                Início
+                {uiLang === 'en' ? 'Home' : uiLang === 'es' ? 'Inicio' : 'Início'}
               </button>
               <button
                 type="button"
@@ -1940,7 +1959,7 @@ export default function App() {
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
-                Catálogo
+                {t.tabCatalog}
               </button>
               <button
                 type="button"
@@ -1951,20 +1970,41 @@ export default function App() {
                     : 'border-transparent text-[#94A0B2] hover:text-[#E8ECF1]'
                 }`}
               >
-                Comunidade
+                {t.tabCommunity}
               </button>
             </div>
           )}
         </nav>
 
-        <div className="shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <select
+            aria-label={t.uiLangAria}
+            value={uiLang}
+            onChange={(e) => {
+              const next = e.target.value as UiLang;
+              setUiLang(next);
+              try {
+                localStorage.setItem('bintext:ui-lang', next);
+              } catch {
+                // ignore
+              }
+            }}
+            className="px-2 py-1.5 text-xs font-mono bg-[#151820] border border-[#2A303D] rounded-md text-[#CBD5E1] focus:border-[#3B82F6] outline-none cursor-pointer"
+          >
+            {(['pt', 'en', 'es'] as UiLang[]).map((code) => (
+              <option key={code} value={code}>
+                {UI_LANG_LABELS[code]}
+              </option>
+            ))}
+          </select>
+
           {hasFile ? (
             <button
               type="button"
               onClick={() => setShowExportModal(true)}
               className="px-4 py-2 text-xs font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Exportar
+              {t.exportBtn}
             </button>
           ) : (
             <button
@@ -1972,7 +2012,7 @@ export default function App() {
               onClick={() => fileInputRef.current?.click()}
               className="px-4 py-2 text-xs font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Abrir arquivo
+              {uiLang === 'en' ? 'Open file' : uiLang === 'es' ? 'Abrir archivo' : 'Abrir arquivo'}
             </button>
           )}
         </div>
@@ -2110,10 +2150,10 @@ export default function App() {
                 className="text-3xl md:text-4xl font-semibold tracking-tight text-[#F8FAFC]"
                 style={{ textWrap: 'balance' }}
               >
-                Tradutor universal de jogos de PC
+                {t.heroTitle}
               </h1>
               <p className="mt-3 text-sm md:text-base text-[#94A0B2] max-w-xl mx-auto leading-relaxed">
-                Arraste qualquer arquivo de texto ou binário do jogo. O app detecta o formato, traduz tudo automaticamente e ajusta frases para caber no limite original.
+                {t.heroDesc}
               </p>
             </div>
 
@@ -2141,7 +2181,7 @@ export default function App() {
             >
               <Upload className="w-7 h-7 text-[#60A5FA] mb-4 transition-transform group-hover:-translate-y-0.5" />
               <span className="text-base font-medium text-[#F1F5F9]">
-                Clique para escolher ou arraste o arquivo aqui
+                {t.dropzoneCta}
               </span>
               <span className="mt-2 text-xs text-[#94A0B2] max-w-2xl leading-relaxed">
                 Binários: .bin · .bim · .dat · .locres · .msbt · .bmg · .fmg · CosmosTextDB<br />
@@ -2158,7 +2198,7 @@ export default function App() {
                 }}
                 className="text-[#60A5FA] hover:text-[#93C5FD] underline underline-offset-4 transition-colors cursor-pointer"
               >
-                Testar com .bin de exemplo
+                {t.sampleBin}
               </button>
               <span aria-hidden="true">·</span>
               <button
@@ -2169,29 +2209,29 @@ export default function App() {
                 }}
                 className="text-[#60A5FA] hover:text-[#93C5FD] underline underline-offset-4 transition-colors cursor-pointer"
               >
-                Testar com .json de exemplo
+                {t.sampleJson}
               </button>
               <span aria-hidden="true">·</span>
-              <span>Extraia .rar antes de enviar</span>
+              <span>{t.extractRarHint}</span>
             </div>
 
             <div className="mt-14 pt-8 border-t border-[#242934] grid grid-cols-1 sm:grid-cols-3 gap-6 text-left">
               <div>
-                <p className="text-sm font-medium text-[#F1F5F9]">Todos os formatos de jogos</p>
+                <p className="text-sm font-medium text-[#F1F5F9]">{t.feat1Title}</p>
                 <p className="mt-1.5 text-xs text-[#94A0B2] leading-relaxed">
-                  Lê containers binários (Unreal .locres, Nintendo .msbt/.bmg, FromSoft .fmg, CosmosTextDB) e mais de 20 formatos de texto e legendas, exportando no mesmo formato.
+                  {t.feat1Desc}
                 </p>
               </div>
               <div>
-                <p className="text-sm font-medium text-[#F1F5F9]">Auto-tradução com limite</p>
+                <p className="text-sm font-medium text-[#F1F5F9]">{t.feat2Title}</p>
                 <p className="mt-1.5 text-xs text-[#94A0B2] leading-relaxed">
-                  Traduz o arquivo inteiro em lotes, recalcula ponteiros automaticamente em containers binários e encurta frases quando o formato exige tamanho fixo.
+                  {t.feat2Desc}
                 </p>
               </div>
               <div>
-                <p className="text-sm font-medium text-[#F1F5F9]">Descompressão e hex</p>
+                <p className="text-sm font-medium text-[#F1F5F9]">{t.feat3Title}</p>
                 <p className="mt-1.5 text-xs text-[#94A0B2] leading-relaxed">
-                  Detecta GZIP/Zlib e arquivos binários mesmo com extensão .json ou .bim, mantém tokens como %s e &#123;0&#125; e inclui inspetor hexadecimal.
+                  {t.feat3Desc}
                 </p>
               </div>
             </div>
@@ -2211,13 +2251,13 @@ export default function App() {
               <span className="font-mono tabular-nums">{formatBytes(analysis!.fileSize)}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
-                {summary.translated.toLocaleString('pt-BR')} / {summary.total.toLocaleString('pt-BR')} traduzidas
+                {summary.translated.toLocaleString()} / {summary.total.toLocaleString()} {t.translatedLabel}
               </span>
               {summary.overflow > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums text-[#FBBF24]">
-                    {summary.overflow} acima do limite
+                    {summary.overflow} {t.overflowLabel}
                   </span>
                 </>
               )}
@@ -2228,7 +2268,7 @@ export default function App() {
               onClick={() => fileInputRef.current?.click()}
               className="text-[#CBD5E1] hover:text-white underline underline-offset-4 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Trocar arquivo
+              {t.changeFile}
             </button>
           </div>
 
@@ -2459,7 +2499,7 @@ export default function App() {
                           setSearchQuery(e.target.value);
                           setPage(0);
                         }}
-                        placeholder={isBinary ? 'Buscar texto ou offset...' : 'Buscar texto ou chave...'}
+                        placeholder={isBinary ? t.searchBin : t.searchText}
                         className="w-52 pl-8 pr-3 py-1.5 text-xs bg-[#151820] border border-[#2A303D] rounded-md text-[#E8ECF1] placeholder:text-[#6B768A] focus:border-[#3B82F6] outline-none"
                       />
                     </div>
@@ -2467,12 +2507,12 @@ export default function App() {
                     <div className="flex items-center p-0.5 bg-[#151820] border border-[#2A303D] rounded-md">
                       {(
                         [
-                          { id: 'all', label: 'Todas' },
-                          { id: 'pending', label: 'Pendentes' },
-                          { id: 'translated', label: 'Traduzidas' },
-                          { id: 'reviewed', label: `Revisadas (${summary.reviewed})` },
-                          { id: 'approved', label: `Aprovadas (${summary.approved})` },
-                          { id: 'overflow', label: `Excedeu (${summary.overflow})` },
+                          { id: 'all', label: t.filterAll },
+                          { id: 'pending', label: t.filterPending },
+                          { id: 'translated', label: t.filterTranslated },
+                          { id: 'reviewed', label: `${t.filterReviewed} (${summary.reviewed})` },
+                          { id: 'approved', label: `${t.filterApproved} (${summary.approved})` },
+                          { id: 'overflow', label: `${t.filterOverflow} (${summary.overflow})` },
                         ] as { id: StatusFilter; label: string }[]
                       ).map((tab) => (
                         <button
@@ -2545,16 +2585,38 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label={t.targetLangLabel}
+                      title={t.targetLangLabel}
+                      value={targetLangCode}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setTargetLangCode(next);
+                        try {
+                          localStorage.setItem('bintext:target-lang', next);
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                      className="px-2.5 py-1.5 text-xs bg-[#151820] border border-[#2A303D] rounded-md text-[#E8ECF1] focus:border-[#3B82F6] outline-none cursor-pointer"
+                    >
+                      {TARGET_LANGUAGES.map((lang) => (
+                        <option key={lang.code} value={lang.code}>
+                          → {lang.label}
+                        </option>
+                      ))}
+                    </select>
+
                     <div
                       role="group"
-                      aria-label="Modo de tradução"
+                      aria-label={t.modeAi}
                       className="flex items-center p-0.5 bg-[#151820] border border-[#2A303D] rounded-md"
                     >
                       {(
                         [
-                          { id: 'ai', label: 'Com IA' },
-                          { id: 'google', label: 'Com Google' },
-                          { id: 'manual', label: 'Manual' },
+                          { id: 'ai', label: t.modeAi },
+                          { id: 'google', label: t.modeGoogle },
+                          { id: 'manual', label: t.modeManual },
                         ] as { id: WorkspaceMode; label: string }[]
                       ).map((m) => (
                         <button
@@ -2634,7 +2696,7 @@ export default function App() {
                       onClick={() => setShowContextRow((v) => !v)}
                       className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#1E232E] border border-[#2A303D] text-[#CBD5E1] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      Opções
+                      {t.optionsBtn}
                     </button>
 
                     <button
@@ -2642,7 +2704,7 @@ export default function App() {
                       onClick={() => importInputRef.current?.click()}
                       className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#1E232E] border border-[#2A303D] text-[#CBD5E1] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      Importar
+                      {t.importBtn}
                     </button>
 
                     {(summary.translated > 0 || Object.keys(collabMap).length > 0) && (
@@ -2650,11 +2712,11 @@ export default function App() {
                         type="button"
                         disabled={autoBusy || isTranslatingBatch}
                         onClick={openClearModal}
-                        title="Limpar traduções deste arquivo para começar do zero"
+                        title={t.clearBtn}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#DC2626]/15 border border-[#2A303D] hover:border-[#DC2626]/45 text-[#CBD5E1] hover:text-[#FCA5A5] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                        Limpar
+                        {t.clearBtn}
                       </button>
                     )}
 
@@ -2663,11 +2725,11 @@ export default function App() {
                         type="button"
                         disabled={autoBusy || isTranslatingBatch}
                         onClick={handlePropagateDuplicates}
-                        title="Preenche apenas linhas vazias que tenham o mesmo texto original de outra fala já traduzida"
+                        title={t.replicateBtn}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#16A34A]/15 hover:bg-[#16A34A]/25 border border-[#16A34A]/40 text-[#86EFAC] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <Copy className="w-3.5 h-3.5" />
-                        Replicar repetidas ({duplicateFillableCount.toLocaleString('pt-BR')})
+                        {t.replicateBtn} ({duplicateFillableCount.toLocaleString()})
                       </button>
                     )}
 
@@ -2679,7 +2741,7 @@ export default function App() {
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#D97706]/20 hover:bg-[#D97706]/30 border border-[#D97706]/45 text-[#FEF3C7] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <Minimize2 className="w-3.5 h-3.5" />
-                        Corrigir limite ({summary.overflow})
+                        {t.fixLimitBtn} ({summary.overflow})
                       </button>
                     )}
 
@@ -2691,7 +2753,7 @@ export default function App() {
                         className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <ArrowDown className="w-3.5 h-3.5" />
-                        Próxima pendente ({summary.pending})
+                        {t.nextPendingBtn} ({summary.pending})
                       </button>
                     ) : (
                       <>
@@ -2706,7 +2768,7 @@ export default function App() {
                           ) : (
                             <Languages className="w-3.5 h-3.5" />
                           )}
-                          Traduzir página
+                          {t.translatePageBtn}
                         </button>
 
                         <button
@@ -2720,7 +2782,7 @@ export default function App() {
                           ) : (
                             <Languages className="w-3.5 h-3.5" />
                           )}
-                          Traduzir tudo ({summary.pending})
+                          {t.translateAllBtn} ({summary.pending})
                         </button>
                       </>
                     )}
@@ -2844,12 +2906,14 @@ export default function App() {
                       <thead className="sticky top-0 z-10 bg-[#13161D] border-b border-[#242934] text-xs font-medium text-[#94A0B2]">
                         <tr>
                           <th className="py-2.5 pl-6 pr-3 w-[150px]">
-                            {isBinary ? 'Offset' : 'Chave / Linha'}
+                            {isBinary ? t.colOffset : t.colKey}
                           </th>
-                          <th className="py-2.5 px-3 w-[36%]">Original</th>
-                          <th className="py-2.5 px-3 w-[38%]">Tradução (PT-BR)</th>
-                          <th className="py-2.5 px-3 w-[124px] text-right">Bytes</th>
-                          <th className="py-2.5 pl-3 pr-6 w-[122px] text-right">Ações</th>
+                          <th className="py-2.5 px-3 w-[36%]">{t.colOriginal}</th>
+                          <th className="py-2.5 px-3 w-[38%]">
+                            {t.colTranslation} ({targetLang.code})
+                          </th>
+                          <th className="py-2.5 px-3 w-[124px] text-right">{t.colBytes}</th>
+                          <th className="py-2.5 pl-3 pr-6 w-[122px] text-right">{t.colActions}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#1C202A]">
@@ -2949,7 +3013,7 @@ export default function App() {
                                       handleJumpNextPending(item.id);
                                     }
                                   }}
-                                  placeholder="Digite a tradução..."
+                                  placeholder={t.translationPlaceholder}
                                   className={`w-full px-2.5 py-1.5 text-[13px] leading-relaxed rounded-md bg-[#0F1115] border transition-colors resize-y outline-none text-[#F1F5F9] placeholder:text-[#4F5869] ${
                                     isOver
                                       ? 'border-[#DC2626]/70 focus:border-[#EF4444]'
@@ -3139,6 +3203,8 @@ export default function App() {
           stripAccents={stripAccents}
           wasDecompressed={wasDecompressed}
           originalCompressionMode={originalCompressionMode}
+          targetLangSuffix={targetLang.fileSuffix}
+          uiLang={uiLang}
           onToggleStripAccents={setStripAccents}
           onClose={() => setShowExportModal(false)}
         />
@@ -3164,6 +3230,8 @@ export default function App() {
           stripAccents={stripAccents}
           isStructuredBin={isStructuredBin}
           gameContext={gameContext}
+          targetLang={targetLang}
+          uiLang={uiLang}
           onApply={updateTranslation}
           onClose={() => setAdaptModalEntry(null)}
         />
@@ -3261,6 +3329,8 @@ export default function App() {
           fileName={analysis!.fileName}
           strings={strings}
           glossary={glossary}
+          targetLangCode={targetLang.googleCode}
+          targetLangLabel={targetLang.label}
           onApplyBatch={handleApplyGoogleWebBatch}
           onClose={() => setShowGoogleModal(false)}
         />

@@ -13,6 +13,8 @@ interface GoogleBatchModalProps {
   fileName: string;
   strings: StructuredEntry[];
   glossary: CommunityGlossaryTerm[];
+  targetLangCode?: string;
+  targetLangLabel?: string;
   onApplyBatch: (updates: Map<string, string>) => void;
   onClose: () => void;
 }
@@ -21,6 +23,8 @@ export function GoogleBatchModal({
   fileName,
   strings,
   glossary,
+  targetLangCode = 'pt',
+  targetLangLabel,
   onApplyBatch,
   onClose,
 }: GoogleBatchModalProps) {
@@ -319,12 +323,12 @@ export function GoogleBatchModal({
                       {copied ? 'Copiado!' : 'Copiar bloco'}
                     </button>
                     <a
-                      href="https://translate.google.com/?sl=auto&tl=pt&op=translate"
+                      href={`https://translate.google.com/?sl=auto&tl=${encodeURIComponent(targetLangCode)}&op=translate`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-[#2A303D] bg-[#1E232E] hover:bg-[#272D3B] text-[#E8ECF1]"
                     >
-                      Abrir Google Tradutor
+                      {targetLangLabel ? `Google Tradutor (${targetLangLabel})` : 'Abrir Google Tradutor'}
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>

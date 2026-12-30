@@ -20,12 +20,19 @@ import {
   findBrokenTags,
   type AdaptationOption,
 } from '../lib/phraseAdapter';
+import {
+  UI_STRINGS,
+  type TargetLanguageOption,
+  type UiLang,
+} from '../lib/i18n';
 
 interface AdaptPhraseModalProps {
   entry: StructuredEntry;
   stripAccents: boolean;
   isStructuredBin: boolean;
   gameContext: string;
+  targetLang: TargetLanguageOption;
+  uiLang: UiLang;
   onApply: (id: string, newText: string) => void;
   onClose: () => void;
 }
@@ -35,9 +42,12 @@ export function AdaptPhraseModal({
   stripAccents,
   isStructuredBin,
   gameContext,
+  targetLang,
+  uiLang,
   onApply,
   onClose,
 }: AdaptPhraseModalProps) {
+  const t = UI_STRINGS[uiLang];
   const [aiOptions, setAiOptions] = useState<AdaptationOption[]>([]);
   const [isLoadingAi, setIsLoadingAi] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
@@ -63,9 +73,10 @@ export function AdaptPhraseModal({
         entry.byteLength,
         entry.encoding,
         stripAccents,
-        isStructuredBin
+        isStructuredBin,
+        targetLang.code
       ),
-    [entry.original, entry.translation, entry.byteLength, entry.encoding, stripAccents, isStructuredBin]
+    [entry.original, entry.translation, entry.byteLength, entry.encoding, stripAccents, isStructuredBin, targetLang.code]
   );
 
   const handleGenerateAi = async () => {
@@ -83,6 +94,7 @@ export function AdaptPhraseModal({
           stripAccents,
           gameContext,
           isStructuredBin,
+          targetLang: targetLang.aiName,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -180,7 +192,7 @@ export function AdaptPhraseModal({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white transition-colors cursor-pointer"
           >
             <Check className="w-3.5 h-3.5" />
-            Aplicar esta versão
+            {t.adaptApplyBtn}
           </button>
         </div>
       </div>
@@ -200,11 +212,11 @@ export function AdaptPhraseModal({
             <Wand2 className="w-4 h-4 text-[#60A5FA]" />
             <div>
               <h2 id="adapt-modal-title" className="text-base font-semibold text-[#F1F5F9]">
-                Adaptar frase com segurança
+                {t.adaptTitle}
               </h2>
               <p className="text-xs text-[#94A0B2] mt-0.5 font-mono">
-                {entry.keyLabel || `Offset ${entry.offset}`} · {ENCODING_LABELS[entry.encoding]}
-                {isStructuredBin ? ' · ponteiros dinâmicos' : ` · limite ${entry.byteLength} B`}
+                {entry.keyLabel || `Offset ${entry.offset}`} · {ENCODING_LABELS[entry.encoding]} · {targetLang.label}
+                {isStructuredBin ? '' : ` · ${entry.byteLength} B`}
               </p>
             </div>
           </div>
@@ -212,7 +224,7 @@ export function AdaptPhraseModal({
             type="button"
             onClick={onClose}
             className="p-1.5 rounded-md text-[#94A0B2] hover:text-white hover:bg-[#222733] transition-colors cursor-pointer"
-            aria-label="Fechar janela"
+            aria-label={t.adaptCloseAria}
           >
             <X className="w-4 h-4" />
           </button>
@@ -221,15 +233,15 @@ export function AdaptPhraseModal({
         <div className="p-6 space-y-5 overflow-y-auto">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div className="rounded-md bg-[#0F1115] border border-[#242934] p-3">
-              <p className="text-[#94A0B2] mb-1">Original</p>
+              <p className="text-[#94A0B2] mb-1">{t.colOriginal}</p>
               <p className="text-[#E2E8F0] whitespace-pre-wrap break-words leading-relaxed">
                 {entry.original}
               </p>
             </div>
             <div className="rounded-md bg-[#0F1115] border border-[#242934] p-3">
-              <p className="text-[#94A0B2] mb-1">Tradução atual</p>
+              <p className="text-[#94A0B2] mb-1">{t.colTranslation}</p>
               <p className="text-[#F1F5F9] whitespace-pre-wrap break-words leading-relaxed">
-                {entry.translation.trim() || '(vazia)'}
+                {entry.translation.trim() || '—'}
               </p>
             </div>
           </div>
@@ -272,7 +284,7 @@ export function AdaptPhraseModal({
 
           <div className="space-y-2.5">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-[#94A0B2]">
-              Opções gratuitas (offline — zero custo)
+              {t.adaptOfflineHeader}
             </h3>
             <div className="space-y-2.5">{offlineOptions.map(renderOptionCard)}</div>
           </div>
@@ -280,7 +292,7 @@ export function AdaptPhraseModal({
           <div className="space-y-2.5 pt-2 border-t border-[#242934]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold uppercase tracking-wide text-[#94A0B2]">
-                Opções com IA (opcional)
+                {t.adaptAiHeader}
               </h3>
               <button
                 type="button"
@@ -293,11 +305,7 @@ export function AdaptPhraseModal({
                 ) : (
                   <Sparkles className="w-3.5 h-3.5 text-[#60A5FA]" />
                 )}
-                {isLoadingAi
-                  ? 'Gerando 3 opções...'
-                  : aiOptions.length > 0
-                    ? 'Gerar novas opções com IA'
-                    : 'Gerar 3 opções com IA'}
+                {isLoadingAi ? '...' : t.adaptGenerateBtn}
               </button>
             </div>
 

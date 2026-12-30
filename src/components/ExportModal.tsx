@@ -28,6 +28,8 @@ import {
   type UniversalParseResult,
 } from '../lib/universalEngine';
 
+import { UI_STRINGS, type UiLang } from '../lib/i18n';
+
 interface ExportModalProps {
   fileName: string;
   format: GameFileFormat;
@@ -37,6 +39,8 @@ interface ExportModalProps {
   stripAccents: boolean;
   wasDecompressed?: boolean;
   originalCompressionMode?: 'gzip' | 'deflate' | null;
+  targetLangSuffix?: string;
+  uiLang?: UiLang;
   onToggleStripAccents: (value: boolean) => void;
   onClose: () => void;
 }
@@ -61,9 +65,12 @@ export function ExportModal({
   stripAccents,
   wasDecompressed = false,
   originalCompressionMode = null,
+  targetLangSuffix = 'ptbr',
+  uiLang = 'pt',
   onToggleStripAccents,
   onClose,
 }: ExportModalProps) {
+  const t = UI_STRINGS[uiLang];
   const [patchMode, setPatchMode] = useState<'expand' | 'fixed-truncate' | 'fixed-skip'>('expand');
   const [skipOverflowText, setSkipOverflowText] = useState(false);
   const [keepOriginalName, setKeepOriginalName] = useState(false);
@@ -253,7 +260,7 @@ export function ExportModal({
     }
   };
 
-  const targetFileName = keepOriginalName ? fileName : `${baseName}_ptbr${ext}`;
+  const targetFileName = keepOriginalName ? fileName : `${baseName}_${targetLangSuffix}${ext}`;
 
   const handleDownloadPrimary = async () => {
     setIsExporting(true);
@@ -330,7 +337,7 @@ export function ExportModal({
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#242934] shrink-0">
           <div>
             <h2 id="export-modal-title" className="text-base font-semibold text-[#F1F5F9]">
-              Aplicar e exportar arquivo traduzido
+              {t.exportModalTitle}
             </h2>
             <p className="text-xs text-[#94A0B2] mt-0.5">{FORMAT_LABELS[format]}</p>
           </div>

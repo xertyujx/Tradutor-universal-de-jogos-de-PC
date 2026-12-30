@@ -242,9 +242,11 @@ export function buildOfflineAdaptations(
   maxBytes: number,
   encoding: SupportedEncoding,
   stripAccents: boolean,
-  isStructuredBin: boolean
+  isStructuredBin: boolean,
+  targetLangCode = 'pt-BR'
 ): AdaptationOption[] {
   const base = translation.trim() ? translation : original;
+  const isPt = targetLangCode.toLowerCase().startsWith('pt');
   const results: AdaptationOption[] = [];
   const seen = new Set<string>();
 
@@ -275,27 +277,30 @@ export function buildOfflineAdaptations(
     cleaned
   );
 
-  // 2. Natural short PT-BR (keeps tone natural while trimming bytes)
-  const natural = applyProtectedReplacements(cleaned, NATURAL_PT_CONTRACTIONS);
-  pushOption(
-    'offline-natural',
-    'Curta (natural)',
-    'Usa contrações naturais do português (pro, pra, tô, tá) mantendo o sentido e o tom do diálogo.',
-    natural
-  );
+  // 2 & 3. Portuguese contraction presets (only when target language is Portuguese)
+  let asciiBase = cleaned;
+  if (isPt) {
+    const natural = applyProtectedReplacements(cleaned, NATURAL_PT_CONTRACTIONS);
+    asciiBase = natural;
+    pushOption(
+      'offline-natural',
+      'Curta (natural)',
+      'Usa contrações naturais do português (pro, pra, tô, tá) mantendo o sentido e o tom do diálogo.',
+      natural
+    );
 
-  // 3. Compact game-safe (for tight byte boxes)
-  const compact = applyProtectedReplacements(cleaned, COMPACT_PT_CONTRACTIONS);
-  pushOption(
-    'offline-compact',
-    'Compacta (p/ limite)',
-    'Abreviações comuns de jogos (vc, mto, pq, tb, agr) para caber em caixas apertadas.',
-    compact
-  );
+    const compact = applyProtectedReplacements(cleaned, COMPACT_PT_CONTRACTIONS);
+    pushOption(
+      'offline-compact',
+      'Compacta (p/ limite)',
+      'Abreviações comuns de jogos (vc, mto, pq, tb, agr) para caber em caixas apertadas.',
+      compact
+    );
+  }
 
   // 4. ASCII-safe (no diacritics — saves UTF-8 bytes & prevents missing font glyphs)
-  const asciiSafe = stripDiacritics(natural);
-  if (asciiSafe !== natural) {
+  const asciiSafe = stripDiacritics(asciiBase);
+  if (asciiSafe !== asciiBase) {
     pushOption(
       'offline-ascii',
       'ASCII seguro (sem acentos)',

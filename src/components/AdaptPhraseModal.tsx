@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -37,6 +37,17 @@ interface AdaptPhraseModalProps {
   onClose: () => void;
 }
 
+const CLIENT_ADAPT_CACHE_MAX = 200;
+const clientAdaptCache = new Map<string, AdaptationOption[]>();
+
+function setClientAdaptCache(key: string, value: AdaptationOption[]): void {
+  if (clientAdaptCache.size >= CLIENT_ADAPT_CACHE_MAX) {
+    const oldest = clientAdaptCache.keys().next().value;
+    if (oldest !== undefined) clientAdaptCache.delete(oldest);
+  }
+  clientAdaptCache.set(key, value);
+}
+
 export function AdaptPhraseModal({
   entry,
   stripAccents,
@@ -48,9 +59,36 @@ export function AdaptPhraseModal({
   onClose,
 }: AdaptPhraseModalProps) {
   const t = UI_STRINGS[uiLang];
-  const [aiOptions, setAiOptions] = useState<AdaptationOption[]>([]);
+  const cacheKey = useMemo(
+    () =>
+      JSON.stringify([
+        entry.original,
+        entry.translation,
+        entry.byteLength,
+        entry.encoding,
+        stripAccents,
+        isStructuredBin,
+        targetLang.code,
+        gameContext,
+      ]),
+    [entry.original, entry.translation, entry.byteLength, entry.encoding, stripAccents, isStructuredBin, targetLang.code, gameContext]
+  );
+
+  const [aiOptions, setAiOptions] = useState<AdaptationOption[]>(
+    () => clientAdaptCache.get(cacheKey) ?? []
+  );
   const [isLoadingAi, setIsLoadingAi] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [cooldownSec, setCooldownSec] = useState(0);
+  const cooldownTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (cooldownTimerRef.current !== null) {
+        window.clearInterval(cooldownTimerRef.current);
+      }
+    };
+  }, []);
 
   const safety = useMemo(
     () =>
@@ -79,7 +117,40 @@ export function AdaptPhraseModal({
     [entry.original, entry.translation, entry.byteLength, entry.encoding, stripAccents, isStructuredBin, targetLang.code]
   );
 
+  const offlineHasFit = useMemo(
+    () => isStructuredBin || offlineOptions.some((o) => o.fitsLimit),
+    [isStructuredBin, offlineOptions]
+  );
+
+  const startCooldown = (seconds: number) => {
+    if (cooldownTimerRef.current !== null) {
+      window.clearInterval(cooldownTimerRef.current);
+    }
+    setCooldownSec(seconds);
+    cooldownTimerRef.current = window.setInterval(() => {
+      setCooldownSec((prev) => {
+        if (prev <= 1) {
+          if (cooldownTimerRef.current !== null) {
+            window.clearInterval(cooldownTimerRef.current);
+            cooldownTimerRef.current = null;
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  };
+
   const handleGenerateAi = async () => {
+    if (isLoadingAi || cooldownSec > 0) return;
+
+    const cached = clientAdaptCache.get(cacheKey);
+    if (cached && cached.length > 0) {
+      setAiOptions(cached);
+      setAiError(null);
+      return;
+    }
+
     setIsLoadingAi(true);
     setAiError(null);
     try {
@@ -99,27 +170,36 @@ export function AdaptPhraseModal({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 429) {
+          startCooldown(data?.isDailyQuota ? 60 : 15);
+        }
         setAiError(data?.error || 'Não foi possível gerar sugestões com IA.');
         return;
       }
       const list = Array.isArray(data?.options) ? data.options : [];
-      const mapped: AdaptationOption[] = list.map(
-        (o: { label: string; description?: string; text: string }, idx: number) => {
-          const bytes = encodeString(o.text, entry.encoding, stripAccents).bytes.length;
-          return {
-            id: `ai-${idx}`,
-            label: o.label,
-            description: o.description || 'Versão adaptada pela IA preservando o sentido.',
-            text: o.text,
-            source: 'ai',
-            bytes,
-            fitsLimit: isStructuredBin ? true : bytes <= entry.byteLength,
-            missingTokens: findMissingPlaceholders(entry.original, o.text),
-            brokenTags: findBrokenTags(o.text),
-          };
-        }
-      );
+      const mapped: AdaptationOption[] = list
+        .map(
+          (o: { label: string; description?: string; text: string }, idx: number) => {
+            const bytes = encodeString(o.text, entry.encoding, stripAccents).bytes.length;
+            return {
+              id: `ai-${idx}`,
+              label: o.label,
+              description: o.description || 'Versão adaptada pela IA preservando o sentido.',
+              text: o.text,
+              source: 'ai' as const,
+              bytes,
+              fitsLimit: isStructuredBin ? true : bytes <= entry.byteLength,
+              missingTokens: findMissingPlaceholders(entry.original, o.text),
+              brokenTags: findBrokenTags(o.text),
+            };
+          }
+        )
+        .sort((a: AdaptationOption, b: AdaptationOption) => {
+          if (a.fitsLimit !== b.fitsLimit) return a.fitsLimit ? -1 : 1;
+          return a.bytes - b.bytes;
+        });
       setAiOptions(mapped);
+      if (mapped.length > 0) setClientAdaptCache(cacheKey, mapped);
     } catch {
       setAiError('Erro de conexão ao gerar opções com IA. Use as opções offline gratuitas acima.');
     } finally {
@@ -133,7 +213,11 @@ export function AdaptPhraseModal({
     return (
       <div
         key={opt.id}
-        className="rounded-md bg-[#0F1115] border border-[#262C38] p-3.5 space-y-2"
+        className={`rounded-md bg-[#0F1115] border p-3.5 space-y-2 ${
+          !isStructuredBin && opt.fitsLimit
+            ? 'border-[#16A34A]/40'
+            : 'border-[#262C38]'
+        }`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -154,7 +238,9 @@ export function AdaptPhraseModal({
             >
               {isStructuredBin
                 ? `${opt.bytes} B`
-                : `${opt.bytes}/${entry.byteLength} B (${delta > 0 ? `+${delta}` : delta})`}
+                : `${opt.bytes}/${entry.byteLength} B (${delta > 0 ? `+${delta}` : delta}) · ${
+                    opt.fitsLimit ? 'Coube' : 'Acima'
+                  }`}
             </span>
             {isSafe ? (
               <span className="inline-flex items-center gap-1 text-[#4ADE80]">
@@ -283,9 +369,20 @@ export function AdaptPhraseModal({
           )}
 
           <div className="space-y-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-[#94A0B2]">
-              {t.adaptOfflineHeader}
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-[#94A0B2]">
+                {t.adaptOfflineHeader}
+              </h3>
+              {!isStructuredBin && (
+                <span
+                  className={`text-[11px] font-mono ${
+                    offlineHasFit ? 'text-[#4ADE80]' : 'text-[#FBBF24]'
+                  }`}
+                >
+                  {offlineHasFit ? 'Opção no limite disponível' : 'Nenhuma coube sem cortar tags'}
+                </span>
+              )}
+            </div>
             <div className="space-y-2.5">{offlineOptions.map(renderOptionCard)}</div>
           </div>
 
@@ -296,7 +393,7 @@ export function AdaptPhraseModal({
               </h3>
               <button
                 type="button"
-                disabled={isLoadingAi}
+                disabled={isLoadingAi || cooldownSec > 0}
                 onClick={handleGenerateAi}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#1E232E] hover:bg-[#272D3B] border border-[#2A303D] text-[#E8ECF1] disabled:opacity-45 cursor-pointer"
               >
@@ -305,7 +402,11 @@ export function AdaptPhraseModal({
                 ) : (
                   <Sparkles className="w-3.5 h-3.5 text-[#60A5FA]" />
                 )}
-                {isLoadingAi ? '...' : t.adaptGenerateBtn}
+                {isLoadingAi
+                  ? '...'
+                  : cooldownSec > 0
+                    ? `Aguarde ${cooldownSec}s`
+                    : t.adaptGenerateBtn}
               </button>
             </div>
 

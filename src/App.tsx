@@ -16,9 +16,18 @@ import {
   Square,
   Trash2,
   Upload,
+  Volume2,
+  VolumeX,
   Wand2,
   X,
 } from 'lucide-react';
+import {
+  loadSoundPrefs,
+  playAppSound,
+  saveSoundPrefs,
+  type SoundPrefs,
+} from './lib/sound';
+import { SoundSettingsPopover } from './components/SoundSettingsPopover';
 import {
   ENCODING_LABELS,
   analyzeFile,
@@ -182,8 +191,14 @@ export default function App() {
   const [page, setPage] = useState(0);
   const [uiLang, setUiLang] = useState<UiLang>(() => detectInitialUiLang());
   const [targetLangCode, setTargetLangCode] = useState<string>(() =>
-    detectInitialTargetLang(detectInitialUiLang())
+    detectInitialTargetLang(uiLang)
   );
+  const [soundPrefs, setSoundPrefs] = useState<SoundPrefs>(() => loadSoundPrefs());
+  const [showSoundMenu, setShowSoundMenu] = useState(false);
+  const handleUpdateSoundPrefs = useCallback((next: SoundPrefs) => {
+    setSoundPrefs(next);
+    saveSoundPrefs(next);
+  }, []);
   const targetLang = useMemo(() => getTargetLanguage(targetLangCode), [targetLangCode]);
   const t = UI_STRINGS[uiLang];
   const [adaptModalEntry, setAdaptModalEntry] = useState<StructuredEntry | null>(null);
@@ -755,21 +770,22 @@ export default function App() {
     return { total: strings.length, translated, pending, overflow, reviewed, approved };
   }, [strings, byteStatsById, collabMap, isStructuredBin]);
 
-  // Count empty lines whose exact trimmed original text already has a translation in this file
+  // Single-pass count of empty lines whose exact trimmed original text already has a translation
   const duplicateFillableCount = useMemo(() => {
     const known = new Set<string>();
+    const emptyCounts = new Map<string, number>();
     for (const s of strings) {
+      const key = s.original.trim();
+      if (!key) continue;
       if (s.translation && s.translation.trim() !== '') {
-        const key = s.original.trim();
-        if (key) known.add(key);
+        known.add(key);
+      } else {
+        emptyCounts.set(key, (emptyCounts.get(key) ?? 0) + 1);
       }
     }
-    if (known.size === 0) return 0;
     let count = 0;
-    for (const s of strings) {
-      if ((!s.translation || s.translation.trim() === '') && known.has(s.original.trim())) {
-        count++;
-      }
+    for (const key of known) {
+      count += emptyCounts.get(key) ?? 0;
     }
     return count;
   }, [strings]);
@@ -810,8 +826,9 @@ export default function App() {
       setBannerNotice(
         `${applied.toLocaleString('pt-BR')} ${applied === 1 ? 'fala repetida preenchida' : 'falas repetidas preenchidas'} (nenhuma tradução existente foi sobrescrita).`
       );
+      playAppSound('apply', soundPrefs);
     }
-  }, [collabMap, strings, translatorName]);
+  }, [collabMap, strings, translatorName, soundPrefs]);
 
   const filteredStrings = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -821,6 +838,7 @@ export default function App() {
       if (statusFilter === 'reviewed' && collabMap[s.id]?.status !== 'reviewed') return false;
       if (statusFilter === 'approved' && collabMap[s.id]?.status !== 'approved') return false;
       if (statusFilter === 'overflow') {
+        if (isStructuredBin) return false;
         const st = byteStatsById.get(s.id);
         if (!st || st.diff <= 0) return false;
       }
@@ -832,7 +850,7 @@ export default function App() {
       }
       return true;
     });
-  }, [strings, statusFilter, searchQuery, byteStatsById, collabMap, isBinary]);
+  }, [strings, statusFilter, searchQuery, byteStatsById, collabMap, isBinary, isStructuredBin]);
 
   const totalPages = Math.max(1, Math.ceil(filteredStrings.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages - 1);
@@ -1176,10 +1194,14 @@ export default function App() {
             setBannerNotice(`${map.size} strings traduzidas nesta página.`);
           }
         }
+        if (items.length > 1 && map.size > 0) {
+          playAppSound('complete', soundPrefs);
+        }
       } catch (err: unknown) {
         setBannerError(
           err instanceof Error ? err.message : 'Erro inesperado ao traduzir as strings.'
         );
+        playAppSound('error', soundPrefs);
       } finally {
         setTranslatingIds((prev) => {
           const next = new Set(prev);
@@ -1189,7 +1211,7 @@ export default function App() {
         if (items.length > 1) setIsTranslatingBatch(false);
       }
     },
-    [callTranslateApi, runShortenPass, strictLimit, keepOriginalIfOver, stripAccents, translateEngine]
+    [callTranslateApi, runShortenPass, strictLimit, keepOriginalIfOver, stripAccents, translateEngine, soundPrefs]
   );
 
   // Auto-translate ALL pending entries across entire file, strictly respecting original limits
@@ -1464,17 +1486,21 @@ export default function App() {
           }${keptNote}${remainingCount > 0 ? ` · ${remainingCount} ainda passaram do limite` : ''}${failNote}.`
         );
       }
+      if (!cancelAutoRef.current && appliedCount > 0) {
+        playAppSound('complete', soundPrefs);
+      }
     } catch (err: unknown) {
       setBannerError(
         err instanceof Error
           ? `${err.message} (${completed} strings já foram salvas.)`
           : 'Erro durante a tradução automática.'
       );
+      playAppSound('error', soundPrefs);
     } finally {
       abortControllerRef.current = null;
       setAutoProgress(null);
     }
-  }, [strings, memory, speedMode, callTranslateApi, runShortenPass, strictLimit, keepOriginalIfOver, stripAccents, translateEngine]);
+  }, [strings, memory, speedMode, callTranslateApi, runShortenPass, strictLimit, keepOriginalIfOver, stripAccents, translateEngine, soundPrefs]);
 
   const handleShortenOverflowing = useCallback(async () => {
     const overItems = strings.filter((s) => {
@@ -1523,18 +1549,20 @@ export default function App() {
             remaining.length > 0 ? ` · ${remaining.length} ainda acima do limite` : ''
           }.`
         );
+        playAppSound('complete', soundPrefs);
       }
     } catch (err: unknown) {
       if (cancelAutoRef.current || (err instanceof Error && err.name === 'AbortError')) {
         setBannerNotice('Correção de limite pausada.');
       } else {
         setBannerError(err instanceof Error ? err.message : 'Erro ao corrigir o limite das traduções.');
+        playAppSound('error', soundPrefs);
       }
     } finally {
       abortControllerRef.current = null;
       setAutoProgress(null);
     }
-  }, [strings, byteStatsById, runShortenPass]);
+  }, [strings, byteStatsById, runShortenPass, soundPrefs]);
 
   const handleTranslatePage = () => {
     const untranslated = pageItems.filter((i) => !i.translation.trim());
@@ -1560,7 +1588,7 @@ export default function App() {
 
       const map = parseImportedTranslations(content, file.name);
       if (map.size === 0) {
-        setBannerError('Nenhuma tradução válida encontrada neste arquivo JSON/CSV.');
+        setBannerError('Nenhuma tradução válida encontrada neste arquivo JSON, CSV ou TXT em blocos.');
         return;
       }
       // Compute updated list and count outside setStrings so React batching never reports 0
@@ -1573,11 +1601,15 @@ export default function App() {
         }
         return s;
       });
-      if (applied > 0) setStrings(updated);
+      if (applied > 0) {
+        setStrings(updated);
+        playAppSound('export', soundPrefs);
+      }
       setBannerNotice(`${applied} traduções importadas de ${file.name}.`);
       setBannerError(null);
     } catch {
-      setBannerError('Não foi possível ler o arquivo de traduções. Use um JSON ou CSV exportado aqui.');
+      setBannerError('Não foi possível ler o arquivo de traduções. Use um JSON, CSV ou blocos TXT exportado aqui.');
+      playAppSound('error', soundPrefs);
     }
   };
 
@@ -1857,7 +1889,7 @@ export default function App() {
       <input
         ref={importInputRef}
         type="file"
-        accept=".json,.csv"
+        accept=".json,.csv,.txt"
         className="hidden"
         onChange={(e) => {
           handleImportTranslations(e.target.files?.[0]);
@@ -1977,6 +2009,49 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2.5 shrink-0">
+          <div className="relative">
+            <button
+              type="button"
+              data-sound-toggle="true"
+              onClick={() => setShowSoundMenu((v) => !v)}
+              title={
+                uiLang === 'en'
+                  ? 'Audio & alert settings'
+                  : uiLang === 'es'
+                    ? 'Opciones de audio y avisos'
+                    : 'Configurações de áudio e avisos'
+              }
+              aria-label={
+                uiLang === 'en'
+                  ? 'Audio settings'
+                  : uiLang === 'es'
+                    ? 'Opciones de audio'
+                    : 'Configurações de áudio'
+              }
+              aria-expanded={showSoundMenu}
+              className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+                soundPrefs.enabled && soundPrefs.volume > 0
+                  ? 'bg-[#151820] border-[#2A303D] text-[#60A5FA] hover:text-[#93C5FD]'
+                  : 'bg-[#151820] border-[#242934] text-[#6B768A] hover:text-[#CBD5E1]'
+              }`}
+            >
+              {soundPrefs.enabled && soundPrefs.volume > 0 ? (
+                <Volume2 className="w-3.5 h-3.5" />
+              ) : (
+                <VolumeX className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            {showSoundMenu && (
+              <SoundSettingsPopover
+                prefs={soundPrefs}
+                uiLang={uiLang}
+                onChange={handleUpdateSoundPrefs}
+                onClose={() => setShowSoundMenu(false)}
+              />
+            )}
+          </div>
+
           <select
             aria-label={t.uiLangAria}
             value={uiLang}
@@ -3232,7 +3307,10 @@ export default function App() {
           gameContext={gameContext}
           targetLang={targetLang}
           uiLang={uiLang}
-          onApply={updateTranslation}
+          onApply={(id, newText) => {
+            updateTranslation(id, newText);
+            playAppSound('apply', soundPrefs);
+          }}
           onClose={() => setAdaptModalEntry(null)}
         />
       )}

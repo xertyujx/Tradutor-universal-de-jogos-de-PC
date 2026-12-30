@@ -1046,14 +1046,135 @@ export function exportStringsAsCsv(strings: ExtractedString[]): string {
   return [header, ...rows].join('\r\n');
 }
 
+const BLOCK_HEADER_RE = /^===\s*\[\d+\]\s*\|\s*ID:\s*(.+?)(?:\s*\|\s*OFFSET:\s*.*?)?\s*===\s*$/;
+
+function encodeBlockId(id: string): string {
+  return id.replace(/%/g, '%25').replace(/\|/g, '%7C').replace(/\r?\n/g, ' ');
+}
+
+function decodeBlockId(raw: string): string {
+  return raw.replace(/%7C/g, '|').replace(/%25/g, '%');
+}
+
+function formatBlockField(label: 'ORIG' | 'TRAD', text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n');
+  if (normalized.includes('\n')) {
+    return `${label}:\n${normalized}`;
+  }
+  return `${label}: ${normalized}`;
+}
+
+export function exportStringsAsBlocksTxt(fileName: string, strings: ExtractedString[]): string {
+  const lines: string[] = [
+    '# BinText — Blocos de Traducao',
+    `# Arquivo: ${fileName}`,
+    '# Edite apenas o texto apos "TRAD:" (pode ter varias linhas).',
+    '# Nao apague as linhas "=== [...] ===" e mantenha tags como %s, {0}, <br>, \\n.',
+    '',
+  ];
+
+  strings.forEach((s, idx) => {
+    const num = String(idx + 1).padStart(4, '0');
+    const safeId = encodeBlockId(s.id);
+    lines.push(
+      `=== [${num}] | ID: ${safeId} | OFFSET: ${formatHexOffset(s.offset)} | MAX: ${s.byteLength} B | ENC: ${s.encoding} ===`
+    );
+    lines.push(formatBlockField('ORIG', s.original));
+    lines.push(formatBlockField('TRAD', s.translation || ''));
+    lines.push('');
+  });
+
+  return lines.join('\r\n');
+}
+
+function parseBlocksTxtTranslations(content: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const cleaned = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = cleaned.split('\n');
+
+  interface RawBlock {
+    id: string;
+    bodyLines: string[];
+  }
+
+  const blocks: RawBlock[] = [];
+  let current: RawBlock | null = null;
+
+  for (const line of lines) {
+    const headerMatch = BLOCK_HEADER_RE.exec(line);
+    if (headerMatch) {
+      if (current) blocks.push(current);
+      current = {
+        id: decodeBlockId(headerMatch[1].trim()),
+        bodyLines: [],
+      };
+      continue;
+    }
+    if (current) {
+      current.bodyLines.push(line);
+    }
+  }
+  if (current) blocks.push(current);
+
+  for (const block of blocks) {
+    // Drop trailing blank separator lines between blocks
+    while (block.bodyLines.length > 0 && block.bodyLines[block.bodyLines.length - 1] === '') {
+      block.bodyLines.pop();
+    }
+
+    const origLineIdx = block.bodyLines.findIndex((l) => /^ORIG:(?:[ ]|$)/.test(l));
+    const tradLineIdx = block.bodyLines.findIndex(
+      (l, i) => i > origLineIdx && /^TRAD:(?:[ ]|$)/.test(l)
+    );
+    if (tradLineIdx === -1) continue;
+
+    // Extract original text for fallback matching
+    let originalText = '';
+    if (origLineIdx >= 0) {
+      const firstOrig = block.bodyLines[origLineIdx].replace(/^ORIG: ?/, '');
+      const midOrig = block.bodyLines.slice(origLineIdx + 1, tradLineIdx);
+      originalText = midOrig.length > 0
+        ? firstOrig === ''
+          ? midOrig.join('\n')
+          : [firstOrig, ...midOrig].join('\n')
+        : firstOrig;
+    }
+
+    // Extract translation text preserving exact multi-line breaks
+    const firstTrad = block.bodyLines[tradLineIdx].replace(/^TRAD: ?/, '');
+    const restTrad = block.bodyLines.slice(tradLineIdx + 1);
+    const transText = restTrad.length > 0
+      ? firstTrad === ''
+        ? restTrad.join('\n')
+        : [firstTrad, ...restTrad].join('\n')
+      : firstTrad;
+
+    if (transText.trim() === '') continue;
+
+    if (block.id) map.set(block.id, transText);
+    if (originalText !== '') map.set(`orig:${originalText}`, transText);
+  }
+
+  return map;
+}
+
 export function parseImportedTranslations(
   content: string,
   fileName: string
 ): Map<string, string> {
   const map = new Map<string, string>();
-  const trimmed = content.trim();
+  const trimmed = content.replace(/^\uFEFF/, '').trim();
+  const lowerName = fileName.toLowerCase();
 
-  if (fileName.toLowerCase().endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+  if (
+    lowerName.endsWith('.txt') ||
+    trimmed.startsWith('# BinText') ||
+    /^===\s*\[\d+\]\s*\|\s*ID:/m.test(trimmed)
+  ) {
+    return parseBlocksTxtTranslations(content);
+  }
+
+  if (lowerName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
     const parsed = JSON.parse(trimmed);
     const list = Array.isArray(parsed) ? parsed : parsed.entries;
     if (Array.isArray(list)) {

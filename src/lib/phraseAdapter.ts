@@ -162,10 +162,9 @@ function applyProtectedReplacements(
   replacements: Array<[RegExp, string]>
 ): string {
   // Temporarily shield tokens/tags so regex contractions never modify inside them
-  const tokenRe =
-    /(%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[sdifuxXoGeEc]|\\n|\\r|\\t|\{[^{}\n]{1,24}\}|<\/?[a-zA-Z][^>\n]{0,30}>|\[\/?[a-zA-Z][^\]\n]{0,20}\])/g;
   const saved: string[] = [];
-  let shielded = text.replace(tokenRe, (m) => {
+  PLACEHOLDER_TOKEN_RE.lastIndex = 0;
+  let shielded = text.replace(PLACEHOLDER_TOKEN_RE, (m) => {
     const idx = saved.push(m) - 1;
     return `\uE000${idx}\uE001`;
   });
@@ -205,6 +204,7 @@ const NATURAL_PT_CONTRACTIONS: Array<[RegExp, string]> = [
   [/\bele está\b/gi, 'ele tá'],
   [/\bela está\b/gi, 'ela tá'],
   [/\bnão está\b/gi, 'não tá'],
+  [/\bpor favor\b/gi, 'favor'],
   [/\.{3,}/g, '...'],
   [/[ \t]+([,.;:!?])/g, '$1'],
   [/[ \t]{2,}/g, ' '],
@@ -215,26 +215,263 @@ const COMPACT_PT_CONTRACTIONS: Array<[RegExp, string]> = [
   [/\bvocês\b/gi, 'vcs'],
   [/\bvocê\b/gi, 'vc'],
   [/\bmuito\b/gi, 'mto'],
+  [/\bmuita\b/gi, 'mta'],
   [/\btambém\b/gi, 'tb'],
   [/\bporque\b/gi, 'pq'],
+  [/\bpor que\b/gi, 'pq'],
   [/\bcomigo\b/gi, 'cmg'],
   [/\bcontigo\b/gi, 'ctg'],
   [/\bquando\b/gi, 'qdo'],
   [/\bquanto\b/gi, 'qto'],
   [/\bagora\b/gi, 'agr'],
+  [/\bdepois\b/gi, 'dps'],
   [/\bobrigado\b/gi, 'obg'],
   [/\bobrigada\b/gi, 'obg'],
   [/\bdesculpe\b/gi, 'desculpa'],
+  [/\bpor favor\b/gi, 'pfv'],
+  [/\bfavor\b/gi, 'pfv'],
+  [/\bmesmo\b/gi, 'msm'],
+  [/\bmesma\b/gi, 'msm'],
   [/\bpara\b/gi, 'pra'],
   [/\bestá\b/gi, 'tá'],
   [/\bestão\b/gi, 'tão'],
+  [/\bestou\b/gi, 'tô'],
   [/\bque\b/gi, 'q'],
+  [/\bcom\b/gi, 'c/'],
+  [/\bsem\b/gi, 's/'],
+  [/\bmensagem\b/gi, 'msg'],
+  [/\bnível\b/gi, 'nvl'],
+  [/\bpersonagem\b/gi, 'pers.'],
+  [/\binimigo\b/gi, 'inim.'],
+  [/\bconfigurações\b/gi, 'config.'],
+  [/\bconfiguração\b/gi, 'config.'],
   [/\s*-\s*/g, '-'],
   [/,\s+/g, ','],
 ];
 
+const ULTRA_PT_CONTRACTIONS: Array<[RegExp, string]> = [
+  ...COMPACT_PT_CONTRACTIONS,
+  [/\bnão\b/gi, 'ñ'],
+  [/\bmais\b/gi, '+'],
+  [/\bmenos\b/gi, '-'],
+  [/\btudo\b/gi, 'td'],
+  [/\btodo\b/gi, 'td'],
+  [/\btoda\b/gi, 'td'],
+  [/\bhoje\b/gi, 'hj'],
+  [/\baqui\b/gi, 'aq'],
+  [/\bainda\b/gi, 'aind'],
+  [/\bpode\b/gi, 'pd'],
+  [/\bfazer\b/gi, 'fzr'],
+  [/\btempo\b/gi, 'tmp'],
+  [/\bcoisa\b/gi, 'cois'],
+  [/\bpessoa\b/gi, 'pess'],
+  [/\.\.\./g, '.'],
+  [/;\s+/g, ';'],
+  [/:\s+/g, ':'],
+];
+
+const NATURAL_EN_CONTRACTIONS: Array<[RegExp, string]> = [
+  [/\bdo not\b/gi, "don't"],
+  [/\bdoes not\b/gi, "doesn't"],
+  [/\bdid not\b/gi, "didn't"],
+  [/\bcannot\b/gi, "can't"],
+  [/\bcan not\b/gi, "can't"],
+  [/\bwill not\b/gi, "won't"],
+  [/\bwould not\b/gi, "wouldn't"],
+  [/\bshould not\b/gi, "shouldn't"],
+  [/\bcould not\b/gi, "couldn't"],
+  [/\bis not\b/gi, "isn't"],
+  [/\bare not\b/gi, "aren't"],
+  [/\bwas not\b/gi, "wasn't"],
+  [/\bwere not\b/gi, "weren't"],
+  [/\bhave not\b/gi, "haven't"],
+  [/\bhas not\b/gi, "hasn't"],
+  [/\bhad not\b/gi, "hadn't"],
+  [/\byou are\b/gi, "you're"],
+  [/\byou will\b/gi, "you'll"],
+  [/\byou have\b/gi, "you've"],
+  [/\bI am\b/g, "I'm"],
+  [/\bI will\b/g, "I'll"],
+  [/\bI have\b/g, "I've"],
+  [/\bit is\b/gi, "it's"],
+  [/\bthat is\b/gi, "that's"],
+  [/\bthere is\b/gi, "there's"],
+  [/\bwe are\b/gi, "we're"],
+  [/\bthey are\b/gi, "they're"],
+  [/\bgoing to\b/gi, 'gonna'],
+  [/\bwant to\b/gi, 'wanna'],
+  [/\.{3,}/g, '...'],
+  [/[ \t]+([,.;:!?])/g, '$1'],
+  [/[ \t]{2,}/g, ' '],
+];
+
+const COMPACT_EN_CONTRACTIONS: Array<[RegExp, string]> = [
+  ...NATURAL_EN_CONTRACTIONS,
+  [/\bplease\b/gi, 'pls'],
+  [/\bbecause\b/gi, 'cuz'],
+  [/\bwithout\b/gi, 'w/o'],
+  [/\bwith\b/gi, 'w/'],
+  [/\bpeople\b/gi, 'ppl'],
+  [/\bbefore\b/gi, 'b4'],
+  [/\babout\b/gi, 'abt'],
+  [/\bmessage\b/gi, 'msg'],
+  [/\blevel\b/gi, 'lvl'],
+  [/\bdamage\b/gi, 'dmg'],
+  [/\bdefense\b/gi, 'def'],
+  [/\battack\b/gi, 'atk'],
+  [/\bhealth\b/gi, 'hp'],
+  [/\byour\b/gi, 'ur'],
+  [/\byou\b/gi, 'u'],
+  [/\bare\b/gi, 'r'],
+  [/\s*-\s*/g, '-'],
+  [/,\s+/g, ','],
+];
+
+const NATURAL_ES_CONTRACTIONS: Array<[RegExp, string]> = [
+  [/\bpor favor\b/gi, 'porfa'],
+  [/\bpara el\b/gi, 'pal'],
+  [/\bpara la\b/gi, 'pa la'],
+  [/\btambién\b/gi, 'tmb'],
+  [/\bporque\b/gi, 'xq'],
+  [/\bustedes\b/gi, 'uds'],
+  [/\busted\b/gi, 'ud'],
+  [/\bgracias\b/gi, 'grcs'],
+  [/\.{3,}/g, '...'],
+  [/[ \t]+([,.;:!?])/g, '$1'],
+  [/[ \t]{2,}/g, ' '],
+];
+
+const COMPACT_ES_CONTRACTIONS: Array<[RegExp, string]> = [
+  ...NATURAL_ES_CONTRACTIONS,
+  [/\bque\b/gi, 'q'],
+  [/\bmucho\b/gi, 'mcho'],
+  [/\bmucha\b/gi, 'mcha'],
+  [/\bpara\b/gi, 'pa'],
+  [/\bestás\b/gi, 'tás'],
+  [/\bestoy\b/gi, 'toy'],
+  [/\bcon\b/gi, 'c/'],
+  [/\bsin\b/gi, 's/'],
+  [/\bmensaje\b/gi, 'msj'],
+  [/\bnivel\b/gi, 'nvl'],
+  [/\s*-\s*/g, '-'],
+  [/,\s+/g, ','],
+];
+
+const PLACEHOLDER_TOKEN_RE =
+  /(%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[sdifuxXoGeEc]|\\n|\\r|\\t|\{[^{}\n]{1,24}\}|<\/?[a-zA-Z][^>\n]{0,30}>|\[\/?[a-zA-Z][^\]\n]{0,20}\])/g;
+
+function tightenPunctuation(text: string): string {
+  return text
+    .replace(/\.\.\./g, '.')
+    .replace(/[ \t]*([,.;:!?])[ \t]*/g, '$1 ')
+    .replace(/[ \t]+$/g, '')
+    .replace(/[ \t]*([,.;:!?])$/g, '$1')
+    .replace(/[ \t]*-[ \t]*/g, '-')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * Guarantees a text that strictly fits within maxBytes while preserving all original placeholders/tags
+ * (as long as the placeholders themselves fit inside maxBytes).
+ */
+function trimToByteLimitSafe(
+  original: string,
+  candidate: string,
+  maxBytes: number,
+  encoding: SupportedEncoding,
+  stripAccents: boolean
+): string | null {
+  if (maxBytes <= 0) return null;
+  const measure = (s: string) => encodeString(s, encoding, stripAccents).bytes.length;
+  if (measure(candidate) <= maxBytes) return candidate;
+
+  // Keep leading/trailing tags from original that must survive
+  const requiredTokens = extractPlaceholders(original);
+  const trailingTokens: string[] = [];
+  for (const tok of requiredTokens) {
+    if (!candidate.includes(tok)) {
+      trailingTokens.push(tok);
+    }
+  }
+
+  // Split candidate into plain text segments vs protected tokens so we only shorten plain text
+  const parts: Array<{ value: string; isToken: boolean }> = [];
+  let lastIdx = 0;
+  PLACEHOLDER_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PLACEHOLDER_TOKEN_RE.exec(candidate)) !== null) {
+    if (m.index > lastIdx) {
+      parts.push({ value: candidate.slice(lastIdx, m.index), isToken: false });
+    }
+    parts.push({ value: m[0], isToken: true });
+    lastIdx = m.index + m[0].length;
+  }
+  if (lastIdx < candidate.length) {
+    parts.push({ value: candidate.slice(lastIdx), isToken: false });
+  }
+
+  const fixedSuffix = trailingTokens.join('');
+  const tokenText = parts
+    .filter((p) => p.isToken)
+    .map((p) => p.value)
+    .join('');
+
+  // If even the required tokens alone exceed maxBytes, we cannot fit strictly without breaking tags
+  if (measure(tokenText + fixedSuffix) > maxBytes) {
+    return null;
+  }
+
+  // Drop trailing words from the last non-empty plain segment until it fits
+  const buildFromParts = (arr: Array<{ value: string; isToken: boolean }>, ellipsis: string) => {
+    let out = arr.map((p) => p.value).join('').trim();
+    if (ellipsis && !out.endsWith(ellipsis)) {
+      out = out.replace(/[,.;:\-\s]+$/g, '') + ellipsis;
+    }
+    return (out + fixedSuffix).replace(/[ \t]{2,}/g, ' ').trim();
+  };
+
+  // Try without losing tags by trimming the longest plain segments word by word
+  const working = parts.map((p) => ({ ...p }));
+  for (let step = 0; step < 300; step++) {
+    const withDots = buildFromParts(working, '...');
+    if (measure(withDots) <= maxBytes) return withDots;
+
+    const withDot = buildFromParts(working, '.');
+    if (measure(withDot) <= maxBytes) return withDot;
+
+    const plain = buildFromParts(working, '');
+    if (measure(plain) <= maxBytes) return plain;
+
+    // Pick the last plain text segment that still has words
+    let targetIdx = -1;
+    for (let i = working.length - 1; i >= 0; i--) {
+      if (!working[i].isToken && working[i].value.trim().length > 0) {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx === -1) break;
+
+    const seg = working[targetIdx].value.trimEnd();
+    const lastSpace = seg.search(/\s+\S+$/);
+    if (lastSpace > 0) {
+      working[targetIdx].value = seg.slice(0, lastSpace);
+    } else if (seg.length > 1) {
+      // Single long word remaining — shorten character by character safely
+      working[targetIdx].value = seg.slice(0, seg.length - 1);
+    } else {
+      working[targetIdx].value = '';
+    }
+  }
+
+  const finalCheck = buildFromParts(working, '');
+  return measure(finalCheck) <= maxBytes ? finalCheck : null;
+}
+
 /**
  * Generates instant, 100% offline (zero API cost) adaptation candidates for a single phrase.
+ * When a fixed byte limit applies, always tries to include at least one option that fits inside maxBytes.
  */
 export function buildOfflineAdaptations(
   original: string,
@@ -246,7 +483,10 @@ export function buildOfflineAdaptations(
   targetLangCode = 'pt-BR'
 ): AdaptationOption[] {
   const base = translation.trim() ? translation : original;
-  const isPt = targetLangCode.toLowerCase().startsWith('pt');
+  const langLower = targetLangCode.toLowerCase();
+  const isPt = langLower.startsWith('pt');
+  const isEn = langLower.startsWith('en');
+  const isEs = langLower.startsWith('es');
   const results: AdaptationOption[] = [];
   const seen = new Set<string>();
 
@@ -277,11 +517,11 @@ export function buildOfflineAdaptations(
     cleaned
   );
 
-  // 2 & 3. Portuguese contraction presets (only when target language is Portuguese)
-  let asciiBase = cleaned;
+  // 2 & 3. Language-aware contraction presets
+  let compactBase = cleaned;
   if (isPt) {
     const natural = applyProtectedReplacements(cleaned, NATURAL_PT_CONTRACTIONS);
-    asciiBase = natural;
+    compactBase = natural;
     pushOption(
       'offline-natural',
       'Curta (natural)',
@@ -290,23 +530,96 @@ export function buildOfflineAdaptations(
     );
 
     const compact = applyProtectedReplacements(cleaned, COMPACT_PT_CONTRACTIONS);
+    compactBase = compact;
     pushOption(
       'offline-compact',
       'Compacta (p/ limite)',
-      'Abreviações comuns de jogos (vc, mto, pq, tb, agr) para caber em caixas apertadas.',
+      'Abreviações comuns de jogos (vc, mto, pq, tb, agr, c/, s/) para caber em caixas apertadas.',
+      compact
+    );
+
+    if (!isStructuredBin && !results.some((r) => r.fitsLimit)) {
+      const ultra = tightenPunctuation(applyProtectedReplacements(compact, ULTRA_PT_CONTRACTIONS));
+      compactBase = ultra;
+      pushOption(
+        'offline-ultra',
+        'Ultra-compacta',
+        'Aplica abreviações mais agressivas e aperta pontuação para economizar o máximo de bytes.',
+        ultra
+      );
+    }
+  } else if (isEn) {
+    const natural = applyProtectedReplacements(cleaned, NATURAL_EN_CONTRACTIONS);
+    compactBase = natural;
+    pushOption(
+      'offline-natural',
+      'Short (natural)',
+      "Uses natural English contractions (don't, can't, you're, it's) without changing meaning.",
+      natural
+    );
+
+    const compact = applyProtectedReplacements(cleaned, COMPACT_EN_CONTRACTIONS);
+    compactBase = compact;
+    pushOption(
+      'offline-compact',
+      'Compact (game-safe)',
+      'Uses common gaming abbreviations (u, ur, pls, w/, lvl, dmg, msg) to fit tight boxes.',
+      compact
+    );
+  } else if (isEs) {
+    const natural = applyProtectedReplacements(cleaned, NATURAL_ES_CONTRACTIONS);
+    compactBase = natural;
+    pushOption(
+      'offline-natural',
+      'Corta (natural)',
+      'Usa formas cortas naturales del español (porfa, pal, ud, tmb) manteniendo el sentido.',
+      natural
+    );
+
+    const compact = applyProtectedReplacements(cleaned, COMPACT_ES_CONTRACTIONS);
+    compactBase = compact;
+    pushOption(
+      'offline-compact',
+      'Compacta (p/ límite)',
+      'Usa abreviaturas comunes de juegos (q, pa, c/, s/, msj, nvl) para caber en cajas ajustadas.',
       compact
     );
   }
 
   // 4. ASCII-safe (no diacritics — saves UTF-8 bytes & prevents missing font glyphs)
-  const asciiSafe = stripDiacritics(asciiBase);
-  if (asciiSafe !== asciiBase) {
+  const asciiSafe = stripDiacritics(compactBase);
+  if (asciiSafe !== compactBase) {
     pushOption(
       'offline-ascii',
       'ASCII seguro (sem acentos)',
       'Remove acentos e cedilha para evitar letras quadradas em fontes antigas e economizar bytes em UTF-8.',
       asciiSafe
     );
+  }
+
+  // 5. Tight punctuation version if still nothing fits
+  if (!isStructuredBin && !results.some((r) => r.fitsLimit)) {
+    const tightened = tightenPunctuation(asciiSafe !== compactBase ? asciiSafe : compactBase);
+    pushOption(
+      'offline-tight',
+      'Pontuação compacta',
+      'Remove reticências extras e espaços após pontuação para tentar entrar no limite de bytes.',
+      tightened
+    );
+  }
+
+  // 6. Guaranteed tag-safe fit-to-limit fallback (only if NOTHING above fits maxBytes)
+  if (!isStructuredBin && maxBytes > 0 && !results.some((r) => r.fitsLimit)) {
+    const baseForTrim = stripDiacritics(tightenPunctuation(compactBase));
+    const trimmed = trimToByteLimitSafe(original, baseForTrim, maxBytes, encoding, stripAccents);
+    if (trimmed) {
+      pushOption(
+        'offline-fit-limit',
+        'Ajuste forçado no limite',
+        'Encurtado no limite exato de bytes preservando tags. Revise o final da frase (ou use a IA para reescrever mantendo o sentido).',
+        trimmed
+      );
+    }
   }
 
   // Fallback: if nothing changed yet and we have original tokens, offer the placeholder list hint
@@ -321,6 +634,12 @@ export function buildOfflineAdaptations(
       base
     );
   }
+
+  // Always show options that actually fit inside maxBytes first!
+  results.sort((a, b) => {
+    if (a.fitsLimit !== b.fitsLimit) return a.fitsLimit ? -1 : 1;
+    return a.bytes - b.bytes;
+  });
 
   return results;
 }

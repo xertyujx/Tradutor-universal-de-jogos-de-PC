@@ -162,8 +162,8 @@ app.post('/api/translate', async (req: Request, res: Response) => {
             : '2. Traduza TODO o texto de forma completa e natural — IGNORE qualquer limite de tamanho nesta etapa.',
           '3. Chaves técnicas/identificadores internos sem texto humano (ex: "ui_btn_ok_v2"): mantenha igual.',
           stripAccents
-            ? '4. SEM acentos nem cedilha (ex: "nao", "voce", "acao").'
-            : '4. Ortografia natural do português brasileiro.',
+            ? '4. SEM acentos/diacríticos (ex: "nao", "voce", "acao") para economizar bytes.'
+            : `4. Ortografia natural do idioma de destino (${targetLang}).`,
           glossaryBlock,
           gameContext ? `Contexto do jogo: ${gameContext}` : '',
         ]
@@ -308,6 +308,47 @@ interface AdaptBody {
   isStructuredBin?: boolean;
 }
 
+interface AdaptOptionServer {
+  label: string;
+  description: string;
+  text: string;
+  bytes: number;
+  fitsLimit: boolean;
+}
+
+const ADAPT_CACHE_MAX = 300;
+const adaptCache = new Map<string, AdaptOptionServer[]>();
+const inFlightAdapt = new Map<string, Promise<AdaptOptionServer[]>>();
+
+function stripDiacriticsServer(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[–—]/g, '-')
+    .replace(/…/g, '...');
+}
+
+function measureBytesServer(text: string, encoding: string, stripAccents: boolean): number {
+  const prepared = stripAccents ? stripDiacriticsServer(text) : text;
+  if (encoding === 'utf16le' || encoding === 'utf16be') {
+    return prepared.length * 2;
+  }
+  if (encoding === 'ascii' || encoding === 'win1252') {
+    return prepared.length;
+  }
+  return Buffer.byteLength(prepared, 'utf8');
+}
+
+function setAdaptCache(key: string, value: AdaptOptionServer[]): void {
+  if (adaptCache.size >= ADAPT_CACHE_MAX) {
+    const oldestKey = adaptCache.keys().next().value;
+    if (oldestKey !== undefined) adaptCache.delete(oldestKey);
+  }
+  adaptCache.set(key, value);
+}
+
 app.post('/api/adapt', async (req: Request, res: Response) => {
   try {
     const body = req.body as AdaptBody;
@@ -340,88 +381,191 @@ app.post('/api/adapt', async (req: Request, res: Response) => {
         ? body.gameContext.trim().slice(0, 300)
         : '';
 
-    const systemInstruction = [
-      `Você é especialista em adaptação e localização segura de jogos para ${targetLang}.`,
-      'TAREFA: Crie EXATAMENTE 3 versões adaptadas da frase preservando o sentido original e todas as tags técnicas:',
-      '1. "Natural": fluida e fiel ao tom do jogo.',
-      '2. "Curta": mais enxuta para caber melhor na caixa de diálogo sem perder o sentido.',
-      isStructuredBin
-        ? '3. "Compacta": versão bem direta e equilibrada em largura de linha (respeitando quebras <br> / \\n).'
-        : `3. "Compacta": versão mais curta possível tentando caber em até ${maxBytes} bytes (${encoding}).`,
-      'Regras obrigatórias:',
-      '- Preserve EXATAMENTE todos os tokens/tags (%s, %d, %1$s, {0}, {name}, <br>, \\n, \\r, \\t, <color=...>, </color>).',
-      stripAccents
-        ? '- Não use acentos nem cedilha.'
-        : '- Use ortografia natural (evite abreviações exageradas na opção Natural).',
-      gameContext ? `Contexto do jogo: ${gameContext}` : '',
-      'Responda apenas JSON [{label, description, text}].',
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    const prompt = JSON.stringify({
+    const cacheKey = JSON.stringify([
       original,
-      currentTranslation: translation,
+      translation,
       maxBytes,
       encoding,
-    });
+      stripAccents,
+      isStructuredBin,
+      targetLang,
+      gameContext,
+      GEMINI_MODEL,
+    ]);
 
-    const supportsMinimalThinking = /flash|lite/i.test(GEMINI_MODEL);
-    const interaction = await ai.interactions.create({
-      model: GEMINI_MODEL,
-      system_instruction: systemInstruction,
-      input: prompt,
-      store: false,
-      ...(supportsMinimalThinking
-        ? {
-            generation_config: {
-              thinking_level: 'minimal',
-            },
-          }
-        : {}),
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              label: { type: 'string' },
-              description: { type: 'string' },
-              text: { type: 'string' },
-            },
-            required: ['label', 'description', 'text'],
-          },
-        },
-      },
-    });
-
-    const cleaned = (interaction.output_text?.trim() || '[]')
-      .replace(/^```json\s*/i, '')
-      .replace(/^```\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
-    const parsed = JSON.parse(cleaned);
-    if (!Array.isArray(parsed)) {
-      res.status(502).json({ error: 'Resposta inválida ao adaptar a frase.' });
+    const cached = adaptCache.get(cacheKey);
+    if (cached) {
+      res.json({ options: cached, cached: true });
       return;
     }
 
-    const options = parsed
-      .filter(
-        (o) =>
-          o &&
-          typeof o.label === 'string' &&
-          typeof o.text === 'string' &&
-          o.text.trim().length > 0
-      )
-      .slice(0, 3)
-      .map((o) => ({
-        label: o.label.trim().slice(0, 40),
-        description: typeof o.description === 'string' ? o.description.trim().slice(0, 140) : '',
-        text: o.text.trim().slice(0, 4000),
-      }));
+    let pending = inFlightAdapt.get(cacheKey);
+    if (!pending) {
+      const currentBytes = measureBytesServer(translation, encoding, stripAccents);
+      const isUtf16 = encoding === 'utf16le' || encoding === 'utf16be';
+      const maxCharsHint = isUtf16 ? Math.floor(maxBytes / 2) : maxBytes;
+      const mustCutBytes = Math.max(0, currentBytes - maxBytes);
+      const supportsMinimalThinking = /flash|lite/i.test(GEMINI_MODEL);
+
+      const encodingRule = isUtf16
+        ? `Codificação ${encoding}: cada caractere = 2 bytes. Limite exato: ${maxCharsHint} caracteres (${maxBytes} bytes).`
+        : encoding === 'ascii' || encoding === 'win1252'
+          ? `Codificação ${encoding}: cada caractere = 1 byte. Limite exato: ${maxBytes} caracteres (${maxBytes} bytes).`
+          : `Codificação UTF-8: letras sem acento = 1 byte, acentuadas (á, ã, ç, é, ê, ó, ú) = 2 bytes. Limite exato: ${maxBytes} bytes.`;
+
+      const parseAdaptResponse = (rawText?: string): AdaptOptionServer[] => {
+        const cleaned = (rawText?.trim() || '[]')
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const parsed = JSON.parse(cleaned);
+        if (!Array.isArray(parsed)) return [];
+        const seen = new Set<string>();
+        const out: AdaptOptionServer[] = [];
+        for (const o of parsed) {
+          if (
+            !o ||
+            typeof o.label !== 'string' ||
+            typeof o.text !== 'string' ||
+            !o.text.trim()
+          ) {
+            continue;
+          }
+          const text = o.text.trim().slice(0, 4000);
+          if (seen.has(text)) continue;
+          seen.add(text);
+          const bytes = measureBytesServer(text, encoding, stripAccents);
+          out.push({
+            label: o.label.trim().slice(0, 40),
+            description:
+              typeof o.description === 'string' ? o.description.trim().slice(0, 140) : '',
+            text,
+            bytes,
+            fitsLimit: isStructuredBin ? true : bytes <= maxBytes,
+          });
+        }
+        return out;
+      };
+
+      const callAdaptModel = async (extraFeedback?: string) => {
+        const systemInstruction = [
+          `Você é especialista em adaptação e localização segura de jogos para ${targetLang}.`,
+          'TAREFA: Crie EXATAMENTE 3 versões adaptadas preservando o sentido essencial e todas as tags técnicas:',
+          isStructuredBin
+            ? '1. "Natural": fluida e fiel ao tom do jogo.'
+            : `1. "Natural": mais fluida possível; tente ficar em até ${maxBytes} bytes.`,
+          isStructuredBin
+            ? '2. "Curta": mais enxuta para caber melhor na caixa de diálogo.'
+            : `2. "Curta": OBRIGATÓRIO ter <= ${maxBytes} bytes (use sinônimos menores e contrações naturais).`,
+          isStructuredBin
+            ? '3. "Compacta": versão bem direta e equilibrada em largura de linha (respeitando <br> / \\n).'
+            : `3. "Compacta": versão ULTRA-curta garantidamente <= ${maxBytes} bytes (corte palavras extras, use abreviações comuns de jogos e evite acentos se necessário em UTF-8).`,
+          !isStructuredBin ? encodingRule : '',
+          !isStructuredBin && mustCutBytes > 0
+            ? `A tradução atual tem ${currentBytes} bytes e PASSOU ${mustCutBytes} bytes do limite.`
+            : '',
+          'Regras obrigatórias:',
+          '- Preserve EXATAMENTE todos os tokens/tags (%s, %d, %1$s, {0}, {name}, <br>, \\n, \\r, \\t, <color=...>, </color>).',
+          stripAccents
+            ? '- Não use acentos nem cedilha.'
+            : '- Evite abreviações exageradas na opção Natural.',
+          gameContext ? `Contexto do jogo: ${gameContext}` : '',
+          extraFeedback || '',
+          'Responda apenas JSON [{label, description, text}].',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const prompt = JSON.stringify({
+          original,
+          currentTranslation: translation,
+          currentBytes,
+          maxBytes,
+          maxCharsHint,
+          encoding,
+        });
+
+        const interaction = await ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction: systemInstruction,
+          input: prompt,
+          store: false,
+          ...(supportsMinimalThinking
+            ? {
+                generation_config: {
+                  thinking_level: 'minimal',
+                },
+              }
+            : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  label: { type: 'string' },
+                  description: { type: 'string' },
+                  text: { type: 'string' },
+                },
+                required: ['label', 'description', 'text'],
+              },
+            },
+          },
+        });
+        return parseAdaptResponse(interaction.output_text);
+      };
+
+      pending = (async () => {
+        let options = await callAdaptModel();
+
+        // If fixed byte limit applies and ALL 3 suggestions still exceeded maxBytes,
+        // do ONE focused shortening retry with exact byte feedback (never retry on quota/auth errors).
+        if (!isStructuredBin && options.length > 0 && !options.some((o) => o.fitsLimit)) {
+          const shortest = options.reduce((a, b) => (a.bytes < b.bytes ? a : b));
+          const stillOver = shortest.bytes - maxBytes;
+          try {
+            const tighter = await callAdaptModel(
+              `CORREÇÃO OBRIGATÓRIA: sua menor opção anterior ("${shortest.text}") teve ${shortest.bytes} bytes, ainda ${stillOver} bytes ACIMA do limite de ${maxBytes} bytes. Reescreva MUITO mais curto (máximo ${maxCharsHint} chars) mantendo o sentido e todas as tags.`
+            );
+            const mergedMap = new Map<string, AdaptOptionServer>();
+            for (const item of [...tighter, ...options]) {
+              if (!mergedMap.has(item.text)) mergedMap.set(item.text, item);
+            }
+            options = Array.from(mergedMap.values());
+          } catch (retryErr) {
+            const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            if (/RESOURCE_EXHAUSTED|429|Rate limit|PERMISSION_DENIED|API_KEY_INVALID|403|401/i.test(msg)) {
+              // Keep the first round of valid options rather than failing the whole request on retry quota!
+              console.warn('Adapt retry skipped due to rate/quota limit:', msg);
+            }
+          }
+        }
+
+        // Put options that fit inside maxBytes first, sorted shortest-friendly for overflow
+        options.sort((a, b) => {
+          if (a.fitsLimit !== b.fitsLimit) return a.fitsLimit ? -1 : 1;
+          return a.bytes - b.bytes;
+        });
+
+        const top = options.slice(0, 3);
+        if (top.length > 0) setAdaptCache(cacheKey, top);
+        return top;
+      })();
+
+      inFlightAdapt.set(cacheKey, pending);
+      pending.finally(() => {
+        inFlightAdapt.delete(cacheKey);
+      });
+    }
+
+    const options = await pending;
+    if (options.length === 0) {
+      res.status(502).json({ error: 'Resposta inválida ao adaptar a frase.' });
+      return;
+    }
 
     res.json({ options });
   } catch (err: unknown) {
@@ -434,8 +578,12 @@ app.post('/api/adapt', async (req: Request, res: Response) => {
       return;
     }
     if (/RESOURCE_EXHAUSTED|429|Rate limit/i.test(message)) {
+      const isDailyQuota = /per day|daily|quota/i.test(message);
       res.status(429).json({
-        error: 'Limite temporário da IA atingido. Use as opções offline gratuitas ou aguarde alguns segundos.',
+        isDailyQuota,
+        error: isDailyQuota
+          ? 'Cota diária gratuita da IA atingida. Use as opções offline gratuitas acima (incluindo o ajuste no limite).'
+          : 'Limite temporário da IA atingido. Aguarde alguns segundos ou use as opções offline gratuitas acima.',
       });
       return;
     }

@@ -6,12 +6,14 @@ import {
   Eye,
   FileJson,
   FileSpreadsheet,
+  FileText,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import {
   buildPatchedBinary,
   encodeString,
+  exportStringsAsBlocksTxt,
   exportStringsAsCsv,
   exportStringsAsJson,
   extractCombinedBinaryStrings,
@@ -29,6 +31,7 @@ import {
 } from '../lib/universalEngine';
 
 import { UI_STRINGS, type UiLang } from '../lib/i18n';
+import { playAppSound } from '../lib/sound';
 
 interface ExportModalProps {
   fileName: string;
@@ -89,19 +92,21 @@ export function ExportModal({
       for (const s of strings) {
         if (s.translation && s.translation !== s.original) totalTranslated++;
       }
-      const rebuilt =
-        rebuildStructuredBinary(structuredResult, originalData, strings, stripAccents) ||
-        originalData;
+      const rebuilt = rebuildStructuredBinary(structuredResult, originalData, strings, stripAccents);
+      const rebuildFailed = rebuilt === null;
+      const safeData = rebuilt || originalData;
       return {
         isBinary: true as const,
         isStructuredBin: true as const,
-        data: rebuilt,
+        rebuildFailed,
+        skippedOverlapCount: 0,
+        data: safeData,
         totalTranslated,
-        withinLimit: totalTranslated,
+        withinLimit: rebuildFailed ? 0 : totalTranslated,
         overflow: 0,
-        appliedCount: totalTranslated,
-        totalBytesChanged: Math.abs(rebuilt.length - originalData.length),
-        sizeDelta: rebuilt.length - originalData.length,
+        appliedCount: rebuildFailed ? 0 : totalTranslated,
+        totalBytesChanged: Math.abs(safeData.length - originalData.length),
+        sizeDelta: safeData.length - originalData.length,
       };
     }
 
@@ -143,6 +148,9 @@ export function ExportModal({
     const { stats } = patched;
     return {
       isBinary: true as const,
+      isStructuredBin: false as const,
+      rebuildFailed: false,
+      skippedOverlapCount: patchMode === 'expand' ? stats.skippedOverflowCount : 0,
       data: patched.data,
       totalTranslated: stats.totalTranslated,
       withinLimit: stats.appliedExact + stats.appliedPadded,
@@ -164,13 +172,13 @@ export function ExportModal({
   const handleVerifyIntegrity = () => {
     if (!preview.isBinary && structuredResult) {
       const encoded = new TextEncoder().encode(preview.rebuiltText);
-      if (format === 'json') {
+      if (format === 'json' || format === 'arb' || format === 'xcstrings') {
         try {
           JSON.parse(preview.rebuiltText);
         } catch {
           setVerifyReport({
             ok: false,
-            message: 'Falha ao validar JSON gerado. Confira caracteres especiais ou aspas.',
+            message: `Falha ao validar ${FORMAT_LABELS[format]} gerado. Confira caracteres especiais ou aspas.`,
           });
           return;
         }
@@ -203,6 +211,14 @@ export function ExportModal({
     }
 
     if (preview.isBinary && isStructuredBin) {
+      if (preview.rebuildFailed) {
+        setVerifyReport({
+          ok: false,
+          message:
+            'Erro ao reconstruir os ponteiros deste container binário. Salve seu backup em JSON/CSV para não perder as traduções.',
+        });
+        return;
+      }
       const reparsed = parseStructuredGameFile(fileName, preview.data);
       if (!reparsed) {
         setVerifyReport({
@@ -303,6 +319,7 @@ export function ExportModal({
             : ''
         }.`
       );
+      playAppSound('export');
     } finally {
       setIsExporting(false);
     }
@@ -315,6 +332,7 @@ export function ExportModal({
       `${baseName}_traducao.json`
     );
     setLastFeedback('Backup em JSON exportado.');
+    playAppSound('export');
   };
 
   const handleDownloadCsv = () => {
@@ -324,6 +342,17 @@ export function ExportModal({
       `${baseName}_traducao.csv`
     );
     setLastFeedback('Planilha CSV exportada.');
+    playAppSound('export');
+  };
+
+  const handleDownloadBlocksTxt = () => {
+    const txt = exportStringsAsBlocksTxt(fileName, strings);
+    triggerDownload(
+      new Blob([txt], { type: 'text/plain;charset=utf-8' }),
+      `${baseName}_blocos.txt`
+    );
+    setLastFeedback('Blocos .txt exportados (edite após "TRAD:" e reimporte quando quiser).');
+    playAppSound('export');
   };
 
   return (
@@ -557,6 +586,28 @@ export function ExportModal({
             </div>
           )}
 
+          {preview.isBinary && preview.rebuildFailed && (
+            <div className="flex items-start gap-2.5 p-3 rounded-md bg-[#DC2626]/10 border border-[#DC2626]/30 text-xs text-[#FCA5A5]">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#F87171]" />
+              <span>
+                Falha ao recalcular os ponteiros deste arquivo. O download direto foi bloqueado para não gerar um arquivo corrompido ou sem tradução — exporte seu backup em JSON/CSV abaixo.
+              </span>
+            </div>
+          )}
+
+          {preview.isBinary && preview.skippedOverlapCount > 0 && (
+            <div className="flex items-start gap-2.5 p-3 rounded-md bg-[#D97706]/10 border border-[#D97706]/30 text-xs text-[#FDE68A]">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#FBBF24]" />
+              <span>
+                {preview.skippedOverlapCount}{' '}
+                {preview.skippedOverlapCount === 1
+                  ? 'entrada sobreposta foi ignorada'
+                  : 'entradas sobrepostas foram ignoradas'}{' '}
+                para evitar corromper bytes vizinhos.
+              </span>
+            </div>
+          )}
+
           {verifyReport && (
             <div
               className={`flex items-start gap-2 p-3 rounded-md text-xs border ${
@@ -585,7 +636,11 @@ export function ExportModal({
             <button
               type="button"
               onClick={handleDownloadPrimary}
-              disabled={preview.totalTranslated === 0 || isExporting}
+              disabled={
+                preview.totalTranslated === 0 ||
+                isExporting ||
+                (preview.isBinary && preview.rebuildFailed)
+              }
               className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors cursor-pointer"
             >
               <Download className="w-4 h-4" />
@@ -638,12 +693,20 @@ export function ExportModal({
               <button
                 type="button"
                 onClick={handleDownloadCsv}
-                className={`inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#1E232E] border border-[#242934] text-[#CBD5E1] transition-colors cursor-pointer ${
-                  isBinary || isStructuredBin ? 'col-span-2' : ''
-                }`}
+                className="inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#1E232E] border border-[#242934] text-[#CBD5E1] transition-colors cursor-pointer"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 Exportar planilha CSV
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadBlocksTxt}
+                className={`inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-md bg-[#151820] hover:bg-[#1E232E] border border-[#242934] text-[#CBD5E1] transition-colors cursor-pointer ${
+                  !isBinary && !isStructuredBin ? 'col-span-2' : ''
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5 text-[#60A5FA]" />
+                Exportar blocos .txt
               </button>
             </div>
           </div>

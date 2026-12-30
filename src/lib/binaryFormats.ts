@@ -1,4 +1,5 @@
 import {
+  encodeString,
   extractPlaceholders,
   stripDiacritics,
   type ExtractedString,
@@ -390,25 +391,33 @@ function parseUnrealLocres(data: Uint8Array): BinaryFormatParseResult | null {
       stringTable.push({ ...fstr, refCount });
     }
 
-    // Map stringIndex -> best label from namespace/key table
+    // Map stringIndex -> best label from namespace/key table (best-effort so odd headers never break stringTable)
     const indexLabels = new Map<number, string>();
-    if (version >= 2) {
-      reader.readU32(); // entriesCount
-    }
-    const nsCount = reader.readU32();
-    for (let n = 0; n < nsCount && reader.pos + 4 <= strArrayOffset; n++) {
-      if (version >= 2) reader.readU32(); // namespace hash
-      const nsName = reader.readFString().text;
-      const keyCount = reader.readU32();
-      for (let k = 0; k < keyCount && reader.pos + 12 <= strArrayOffset; k++) {
-        if (version >= 2) reader.readU32(); // key hash
-        const keyName = reader.readFString().text;
-        reader.readU32(); // sourceStringHash
-        const strIndex = reader.readI32();
-        if (strIndex >= 0 && strIndex < strCount && !indexLabels.has(strIndex)) {
-          indexLabels.set(strIndex, nsName ? `${nsName}::${keyName}` : keyName);
+    try {
+      if (version >= 2 && reader.pos + 4 <= strArrayOffset) {
+        reader.readU32(); // entriesCount
+      }
+      if (reader.pos + 4 <= strArrayOffset) {
+        const nsCount = reader.readU32();
+        for (let n = 0; n < nsCount && reader.pos + 4 <= strArrayOffset; n++) {
+          if (version >= 2) reader.readU32(); // namespace hash
+          const nsName = reader.readFString().text;
+          if (reader.pos + 4 > strArrayOffset) break;
+          const keyCount = reader.readU32();
+          for (let k = 0; k < keyCount && reader.pos + 12 <= strArrayOffset; k++) {
+            if (version >= 2) reader.readU32(); // key hash
+            const keyName = reader.readFString().text;
+            if (reader.pos + 8 > strArrayOffset) break;
+            reader.readU32(); // sourceStringHash
+            const strIndex = reader.readI32();
+            if (strIndex >= 0 && strIndex < strCount && !indexLabels.has(strIndex)) {
+              indexLabels.set(strIndex, nsName ? `${nsName}::${keyName}` : keyName);
+            }
+          }
         }
       }
+    } catch {
+      // Keep parsed stringTable intact with fallback String # labels
     }
 
     const entries: BinaryFormatEntry[] = [];
@@ -514,17 +523,19 @@ function parseNintendoMsbt(data: Uint8Array): BinaryFormatParseResult | null {
       pos = nextOff;
     }
 
-    // Parse LBL1 labels if present
+    // Parse LBL1 labels if present (bounds-checked)
     const lblSec = sections.find((s) => s.magic === 'LBL1');
-    if (lblSec) {
+    if (lblSec && lblSec.dataOff + 4 <= data.length) {
+      const lblEnd = Math.min(data.length, lblSec.dataOff + lblSec.dataSize);
       const groupCount = dv.getUint32(lblSec.dataOff, le);
       for (let g = 0; g < groupCount; g++) {
         const gOff = lblSec.dataOff + 4 + g * 8;
-        if (gOff + 8 > lblSec.dataOff + lblSec.dataSize) break;
+        if (gOff + 8 > lblEnd) break;
         const numLabels = dv.getUint32(gOff, le);
         let cur = lblSec.dataOff + dv.getUint32(gOff + 4, le);
-        for (let i = 0; i < numLabels && cur < lblSec.dataOff + lblSec.dataSize; i++) {
+        for (let i = 0; i < numLabels && cur < lblEnd; i++) {
           const nameLen = data[cur++];
+          if (cur + nameLen + 4 > lblEnd) break;
           const name = utf8Decoder.decode(data.subarray(cur, cur + nameLen));
           cur += nameLen;
           const idx = dv.getUint32(cur, le);
@@ -535,12 +546,14 @@ function parseNintendoMsbt(data: Uint8Array): BinaryFormatParseResult | null {
     }
 
     const txtSec = sections.find((s) => s.magic === 'TXT2');
-    if (!txtSec) return null;
+    if (!txtSec || txtSec.dataOff + 4 > data.length) return null;
 
     const msgCount = dv.getUint32(txtSec.dataOff, le);
     const offsets: number[] = [];
     for (let i = 0; i < msgCount; i++) {
-      offsets.push(dv.getUint32(txtSec.dataOff + 4 + i * 4, le));
+      const offPos = txtSec.dataOff + 4 + i * 4;
+      if (offPos + 4 > data.length) return null;
+      offsets.push(dv.getUint32(offPos, le));
     }
 
     const rawMessages: Uint8Array[] = [];
@@ -605,7 +618,7 @@ function parseNintendoMsbt(data: Uint8Array): BinaryFormatParseResult | null {
         const outSections: Uint8Array[] = [];
         for (const sec of sections) {
           if (sec.magic !== 'TXT2') {
-            outSections.push(orig.subarray(sec.headerOff, sec.nextOff));
+            outSections.push(orig.subarray(sec.headerOff, Math.min(orig.length, sec.nextOff)));
             continue;
           }
 
@@ -680,6 +693,14 @@ function parseNintendoBmg(data: Uint8Array): BinaryFormatParseResult | null {
     const secCount = dv.getUint32(12, le);
     const encCode = data[16]; // 1 = CP1252, 2 = UTF-16, 3 = Shift-JIS, 4 = UTF-8
     const isUtf16 = encCode === 2;
+    const isUtf8 = encCode === 4;
+    const bmgEntryEncoding: SupportedEncoding = isUtf16
+      ? le
+        ? 'utf16le'
+        : 'utf16be'
+      : isUtf8
+        ? 'utf8'
+        : 'win1252';
 
     interface BmgSection {
       magic: string;
@@ -715,9 +736,20 @@ function parseNintendoBmg(data: Uint8Array): BinaryFormatParseResult | null {
       const absStart = datStart + strOff;
       if (absStart >= dat.nextOff) continue;
 
-      const text = isUtf16
-        ? (le ? readNullTerminatedUtf16Le : readNullTerminatedUtf16Be)(data, absStart, dat.nextOff)
-        : readNullTerminatedUtf8(data, absStart, dat.nextOff);
+      let text: string;
+      if (isUtf16) {
+        text = (le ? readNullTerminatedUtf16Le : readNullTerminatedUtf16Be)(
+          data,
+          absStart,
+          dat.nextOff
+        );
+      } else if (isUtf8) {
+        text = readNullTerminatedUtf8(data, absStart, dat.nextOff);
+      } else {
+        let end = absStart;
+        while (end < dat.nextOff && data[end] !== 0) end++;
+        text = latin1Decoder.decode(data.subarray(absStart, end));
+      }
       const clean = text.replace(/[\x00-\x08\x0e-\x1f]/g, '');
       if (!clean.trim()) continue;
 
@@ -727,8 +759,12 @@ function parseNintendoBmg(data: Uint8Array): BinaryFormatParseResult | null {
           i,
           `BMG_${String(i).padStart(4, '0')}`,
           clean,
-          isUtf16 ? (le ? 'utf16le' : 'utf16be') : 'win1252',
-          isUtf16 ? clean.length * 2 : clean.length,
+          bmgEntryEncoding,
+          isUtf16
+            ? clean.length * 2
+            : isUtf8
+              ? utf8Encoder.encode(clean).length
+              : clean.length,
           isUtf16 ? 2 : 1,
           { entryIndex: i }
         )
@@ -773,7 +809,9 @@ function parseNintendoBmg(data: Uint8Array): BinaryFormatParseResult | null {
               ? le
                 ? encodeUtf16Le(t)
                 : encodeUtf16Be(t)
-              : utf8Encoder.encode(t);
+              : isUtf8
+                ? utf8Encoder.encode(t)
+                : encodeString(t, 'win1252', false).bytes;
             datChunks.push(enc, new Uint8Array(isUtf16 ? 2 : 1));
             datCursor += enc.length + (isUtf16 ? 2 : 1);
           } else {
@@ -826,9 +864,10 @@ function parseNintendoBmg(data: Uint8Array): BinaryFormatParseResult | null {
 export function isFromSoftwareFmg(fileName: string, data: Uint8Array): boolean {
   if (!fileName.toLowerCase().endsWith('.fmg') || data.length < 32) return false;
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const version = data[1];
   const le = data[3] === 0;
   const fileSize = dv.getUint32(4, le);
-  return fileSize === data.length && data[0] === 0 && data[2] === 0;
+  return version <= 2 && fileSize === data.length && data[0] === 0 && data[2] === 0;
 }
 
 function parseFromSoftwareFmg(data: Uint8Array): BinaryFormatParseResult | null {
@@ -910,7 +949,7 @@ function parseFromSoftwareFmg(data: Uint8Array): BinaryFormatParseResult | null 
         let cursor = poolStart;
         for (let i = 0; i < stringCount; i++) {
           const oldOff = offsets[i] ?? 0;
-          if (oldOff === 0 && !replacements.has(i)) continue;
+          if ((oldOff === 0 || oldOff >= orig.length) && !replacements.has(i)) continue;
           const text = replacements.has(i)
             ? replacements.get(i)!
             : (le ? readNullTerminatedUtf16Le : readNullTerminatedUtf16Be)(orig, oldOff, orig.length);
